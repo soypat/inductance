@@ -62,7 +62,7 @@ The engine is split the way kui is (section 15):
 | Tier | Holds | Allocates | Depends on |
 |---|---|---|---|
 | Leaf packages (`fix`, `render/raster`) | One number family or algorithm over caller-owned memory, with no engine types | Never | Standard library |
-| Root package | Vocabulary only: handles, commands, events, the draw list, HAL and runtime interfaces, the error enum | Never | Standard library, leaf packages |
+| Root package | Vocabulary only: handles, commands, events, the draw list, HAL and runtime interfaces, the error enum | Never | Standard library, leaf packages, geometry |
 | Heapless implementations (a `*2go`-style package) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
 | Runtime packages | The full engine: sim, view, renderer front end, scheduler | Never after `Configure` | Root, heapless tier |
 | `bindings` module (separate `go.mod`) | Adapters to third parties: wgpu-native, browser WebGPU, GLFW, DOM, TinyGo display and input drivers | As the third party does | Root, the third party |
@@ -79,6 +79,9 @@ Rules:
   the reference that fancier ones are fuzzed against.
 - Leaf packages sit below every tier, like lneto's protocol packages: anything may import them and
   they import nothing of the engine. Fixed-point numbers live in `fix`, not in the root package.
+- Rendering follows the same tiers: `render` holds backend-neutral vocabulary (`Camera`,
+  `Transform`) at root level; `render/soft`, the software backend's vertex stage, is a runtime
+  package that allocates its scratch in `Configure`; `render/raster` is a leaf.
 - Errors are a small `uint8` enum of constants that never allocate (`ErrCapacity`, `ErrStaleHandle`,
   `ErrWouldBlock`, ...), as in kui and lneto.
 
@@ -255,6 +258,9 @@ type Angle uint16
 - **Conversion boundaries.** Data authored in decimal is parsed and converted to fixed point at load;
   parsing and conversion are deterministic. The view converts fixed to `float32` once per visible
   entity per frame. Nothing else crosses.
+- **The world is right-handed with Z up.** A sim `fix.Vec2` is the world's (X, Y) ground position
+  and height is Z, so a 2D sim moves units on the ground plane without remapping axes. The view
+  builds `ms3.Vec{X, Y, Z}` from them; geometry's 3D types need no convention of their own.
 - **Float math outside the sim is geometry's**: `ms3` (vectors, `Mat4`, quaternions, boxes, planes)
   for camera, transforms, culling and the software backend's vertex stage, `ms2` and `ms1` for 2D and
   scalars. The engine writes no float vector or matrix types of its own; what it lacks (projection
@@ -683,6 +689,37 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
   fill rule, a caller-owned 16-bit depth buffer per band, flat or vertex colour, no floats. Painting
   in bands or tiles gives the same pixels as painting at once. It writes through the same `Target`
   method set as kui's software painter, so world and UI share each band buffer.
+- **Conventions, shared by both backends.** `render.Camera` and `render.Transform` are plain,
+  backend-neutral data, so a game moves between backends unchanged.
+  - World: right-handed, Z up (section 7). View space looks down −Z with +Y up the screen.
+  - Clip space is WebGPU's: x and y in [−w, w], z in [0, w], y up. The framebuffer's y grows down.
+  - Matrices multiply column vectors: `MVP = Projection × View × Model`. geometry's `Mat4` stores
+    rows, so the WebGPU backend uploads `m.Transpose().Array()`.
+  - Front faces are counterclockwise seen from outside, as in glTF.
+  - Software depth is `round(z/w × 65534)`; 65535 is `raster.Far` and is never drawn.
+- **The software vertex stage hands triangles to a pluggable sink.** `soft.Stage` culls each mesh
+  by its bounding sphere against the frustum, transforms every vertex once, rejects triangles
+  wholly outside one plane, clips the rest, projects them to integer subpixels, culls back faces
+  and hands each triangle to a `soft.Sink`. The stage never knows its sink, as lneto's
+  `tcp.Handler` never knows its `tcp.Policy`: where triangles are kept is a choice per game and
+  per platform, made without touching the stage. The stage's scratch is 34 bytes per vertex of the
+  largest mesh (16 B clip position, 16 B projected vertex, 2 B outcode): 17 KiB for 512 vertices.
+
+  | Sink | Memory | Vertex work | For |
+  |---|---|---|---|
+  | `soft.List`: store per frame | 56 B per triangle (1000 → 56 KiB), fixed at Configure; overflow is counted and dropped | Once per frame. Each band then rejects every stored triangle outside it by its bounding box, about 20 integer operations | Microcontrollers with RAM to spare: the default |
+  | `*raster.Rasterizer`: replay | None per triangle | Repeated for every band: the game calls `Begin` and `Draw` again per band | RAM-starved microcontrollers with an FPU; on soft float the repeated vertex work dominates |
+  | Tile bins (not built) | An index list per tile | Once per frame; tiles painted in parallel by the worker pool, without locks since tiles are disjoint | Desktop software fallback for large scenes |
+  | WebGPU backend | GPU buffers (section 14.2) | On the GPU | Desktop and web games |
+
+- **Clipping keeps shared edges watertight.** Triangles are clipped in clip space (Sutherland–
+  Hodgman) against the near and far planes and a guard band, never against the screen: the
+  rasterizer already clips to its band per pixel. The guard band only keeps projected coordinates
+  inside `raster.MaxCoord`; it sits ⌊2²¹ / (16 · max(W, H))⌋ − 2 half-screens out, about 200 screen
+  widths around a 320×240 screen, so almost no triangle needs it. Each crossing edge is cut from its
+  inside vertex toward its outside one, so the two triangles sharing it compute bit-identical
+  points: they walk it in opposite directions. Clipped triangles take their facing from the sign
+  of det[x y w] in clip space, which stays valid when vertices lie behind the eye.
 - **Every optional feature has a capability flag and a documented fallback.** BAR ships a
   no-geometry-shader version of each shader that uses one (`BAR: AGENTS.md`, `*_nogs` shaders).
 

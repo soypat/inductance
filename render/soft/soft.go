@@ -1,0 +1,417 @@
+// Package soft is the vertex stage of the software render backend: it culls, transforms, clips
+// and projects meshes into the screen triangles that package raster fills.
+//
+// A [Stage] computes triangles and a [Sink] decides what becomes of them, the way a tcp.Policy
+// steers a tcp.Handler in lneto. A [List] keeps a frame's triangles and fills them into each
+// band of the screen: the microcontroller default. A *raster.Rasterizer fills triangles as they
+// come, so drawing every mesh again for each band (replay) needs no triangle memory. Other
+// strategies, such as binning triangles into tiles painted in parallel on a desktop, are further
+// Sinks and need no change to the Stage.
+//
+// Conventions are those of package render: right-handed Z-up world, WebGPU clip space. Front
+// faces are counterclockwise seen from outside the mesh.
+package soft
+
+import (
+	"errors"
+	"image/color"
+
+	"github.com/soypat/geometry/ms3"
+	"github.com/soypat/inductance/render"
+	"github.com/soypat/inductance/render/raster"
+)
+
+// Mesh is triangle geometry for the software backend. The caller, usually the asset store, owns
+// it; Draw only reads it, so it may live in flash.
+type Mesh struct {
+	Pos   []ms3.Vec     // Model-space vertex positions, at most Config.MaxVertices.
+	Color []color.NRGBA // Vertex colours for smooth shading. Nil shades flat with Face.
+	Face  []color.NRGBA // Triangle colours for flat shading, used when Color is nil.
+	// Index holds three vertex indices per triangle, counterclockwise seen from the front.
+	Index []uint16
+	// Center and Radius bound every vertex: a mesh whose sphere misses the view is skipped.
+	Center ms3.Vec
+	Radius float32
+	// TwoSided draws back faces too, for open surfaces seen from both sides.
+	TwoSided bool
+}
+
+// Sink receives the triangles of a [Stage] and decides when and where they are filled. t is
+// valid during the call only: copy what you keep.
+type Sink interface {
+	Fill(t *raster.Triangle)
+}
+
+// Config sizes a [Stage].
+type Config struct {
+	Width, Height int // Screen size in pixels, at most 65536.
+	MaxVertices   int // Vertex count of the largest Mesh, at most 65536.
+}
+
+// Stats counts what a Stage did since its last Begin.
+type Stats struct {
+	Culled    int // Meshes whose bounding sphere missed the view.
+	Rejected  int // Triangles wholly outside one plane of the view.
+	BackFaces int // Triangles facing away, or with no area on screen.
+	Clipped   int // Triangles cut by the near, far or guard-band planes.
+	Emitted   int // Triangles handed to the Sink.
+}
+
+// Stage is the software vertex stage. It keeps no triangles: everything it makes goes to the
+// Sink given to Draw. Its scratch holds 34 bytes per vertex of the largest mesh, allocated by
+// Configure. A Stage is used by one goroutine at a time.
+type Stage struct {
+	viewProj ms3.Mat4
+	frustum  ms3.Frustum
+	sx, sy   float32 // Subpixels per unit of normalized device coordinates, across and down.
+	guard    float32 // Guard band: vertices with |x| or |y| beyond guard·w are clipped.
+
+	clip []clipVert      // Clip-space position of each mesh vertex.
+	proj []raster.Vertex // Screen position of each mesh vertex that needs no clipping.
+	code []uint16        // Outcode of each mesh vertex.
+
+	poly  [2][maxPoly]polyVert // Polygons while clipping.
+	tri   raster.Triangle      // Handed to the Sink. A field, so that passing it never allocates.
+	stats Stats
+}
+
+// clipVert is a position in clip space.
+type clipVert struct{ x, y, z, w float32 }
+
+// polyVert is a vertex of a polygon being clipped: position and colour.
+type polyVert struct {
+	clipVert
+	r, g, b float32
+}
+
+// maxPoly bounds a clipped triangle: each of the six planes adds at most one vertex.
+const maxPoly = 3 + 6
+
+// Outcode bits. The first four only reject triangles; the rest also mark planes to clip against.
+const (
+	outLeft    = 1 << iota // x < -w
+	outRight               // x > w
+	outBottom              // y < -w
+	outTop                 // y > w
+	clipNear               // z < 0
+	clipFar                // z > w
+	clipLeft               // x < -guard·w
+	clipRight              // x > guard·w
+	clipBottom             // y < -guard·w
+	clipTop                // y > guard·w
+
+	needClip = clipNear | clipFar | clipLeft | clipRight | clipBottom | clipTop
+)
+
+const numPlanes = 6 // Clip planes, in the order of their outcode bits from clipNear.
+
+var errConfig = errors.New("soft: invalid Config")
+
+// Configure sizes the stage for a screen and its meshes. It allocates the vertex scratch,
+// reusing the previous one when large enough.
+func (s *Stage) Configure(cfg Config) error {
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.MaxVertices <= 0 || cfg.MaxVertices > 1<<16 {
+		return errConfig
+	}
+	// Projected coordinates must stay within the rasterizer's: (1+guard)·SubPixel·size/2 <=
+	// MaxCoord, with one guard unit of margin for float rounding at the clip planes.
+	guard := 2*raster.MaxCoord/(raster.SubPixel*max(cfg.Width, cfg.Height)) - 2
+	if guard < 1 {
+		return errConfig
+	}
+	n := cfg.MaxVertices
+	if cap(s.clip) < n {
+		s.clip = make([]clipVert, n)
+		s.proj = make([]raster.Vertex, n)
+		s.code = make([]uint16, n)
+	}
+	*s = Stage{
+		clip:  s.clip[:n],
+		proj:  s.proj[:n],
+		code:  s.code[:n],
+		sx:    float32(raster.SubPixel*cfg.Width) / 2,
+		sy:    float32(raster.SubPixel*cfg.Height) / 2,
+		guard: float32(guard),
+	}
+	return nil
+}
+
+// Begin starts drawing with the view-projection matrix viewProj, such as
+// render.Camera.ViewProj, and resets the Stats. Call it once per frame, or once per band when
+// replaying.
+func (s *Stage) Begin(viewProj ms3.Mat4) {
+	s.viewProj = viewProj
+	s.frustum = ms3.FrustumFromMat4(viewProj)
+	s.stats = Stats{}
+}
+
+// Stats returns what the stage did since Begin.
+func (s *Stage) Stats() Stats { return s.stats }
+
+// Draw hands the visible front-facing triangles of m, placed by t, to dst, in index order. A
+// mesh with more vertices than Config.MaxVertices panics.
+func (s *Stage) Draw(m *Mesh, t render.Transform, dst Sink) {
+	if len(m.Pos) > len(s.clip) {
+		panic("soft: mesh has more vertices than Config.MaxVertices")
+	}
+	radius := m.Radius * t.Scale
+	if radius < 0 {
+		radius = -radius
+	}
+	if !s.frustum.IntersectsSphere(t.Apply(m.Center), radius) {
+		s.stats.Culled++
+		return
+	}
+	mvp := ms3.MulMat4(s.viewProj, t.Mat4())
+	for i, p := range m.Pos {
+		c, w := mvp.MulPositionW(p)
+		v := clipVert{c.X, c.Y, c.Z, w}
+		code := s.outcode(v)
+		s.clip[i], s.code[i] = v, code
+		if code&needClip == 0 {
+			s.proj[i] = s.project(v)
+		}
+	}
+	smooth := m.Color != nil
+	for i := 0; i+2 < len(m.Index); i += 3 {
+		ia, ib, ic := m.Index[i], m.Index[i+1], m.Index[i+2]
+		ca, cb, cc := s.code[ia], s.code[ib], s.code[ic]
+		if ca&cb&cc != 0 {
+			s.stats.Rejected++
+			continue
+		}
+		var face color.NRGBA
+		if !smooth {
+			face = m.Face[i/3]
+		}
+		if (ca|cb|cc)&needClip != 0 {
+			s.stats.Clipped++
+			s.clipTriangle(m, [3]uint16{ia, ib, ic}, (ca|cb|cc)&needClip, face, dst)
+			continue
+		}
+		a, b, c := s.proj[ia], s.proj[ib], s.proj[ic]
+		if smooth {
+			a.Color, b.Color, c.Color = m.Color[ia], m.Color[ib], m.Color[ic]
+		}
+		if !m.TwoSided && area(a, b, c) >= 0 {
+			s.stats.BackFaces++
+			continue
+		}
+		s.emit(dst, a, b, c, face, smooth)
+	}
+}
+
+// clipTriangle clips the triangle of m with vertex indices idx against the planes marked in
+// planes, then hands the fan of the remaining polygon to dst.
+func (s *Stage) clipTriangle(m *Mesh, idx [3]uint16, planes uint16, face color.NRGBA, dst Sink) {
+	a, b, c := s.clip[idx[0]], s.clip[idx[1]], s.clip[idx[2]]
+	// The sign of det[x y w] is the orientation of the triangle as seen from the eye: it holds
+	// for every piece left after clipping, even when some vertices lie behind the eye, where
+	// the projected area means nothing.
+	det := a.x*(b.y*c.w-b.w*c.y) - a.y*(b.x*c.w-b.w*c.x) + a.w*(b.x*c.y-b.y*c.x)
+	if !m.TwoSided && det <= 0 {
+		s.stats.BackFaces++
+		return
+	}
+	smooth := m.Color != nil
+	in, out := s.poly[0][:0], s.poly[1][:0]
+	for _, i := range idx {
+		v := polyVert{clipVert: s.clip[i]}
+		if smooth {
+			col := m.Color[i]
+			v.r, v.g, v.b = float32(col.R), float32(col.G), float32(col.B)
+		}
+		in = append(in, v)
+	}
+	for p := range numPlanes {
+		if planes&(clipNear<<p) == 0 {
+			continue
+		}
+		out = clipPolygon(out[:0], in, p, s.guard)
+		in, out = out, in
+		if len(in) < 3 {
+			return // Nothing of the triangle lies inside this plane.
+		}
+	}
+	var pv [maxPoly]raster.Vertex
+	for i := range in {
+		pv[i] = s.project(in[i].clipVert)
+		if smooth {
+			pv[i].Color = color.NRGBA{toByte(in[i].r), toByte(in[i].g), toByte(in[i].b), 255}
+		}
+	}
+	for i := 1; i+1 < len(in); i++ {
+		s.emit(dst, pv[0], pv[i], pv[i+1], face, smooth)
+	}
+}
+
+// clipPolygon appends to dst the part of polygon src on the inside of plane p.
+func clipPolygon(dst, src []polyVert, p int, guard float32) []polyVert {
+	prev := src[len(src)-1]
+	dPrev := dist(p, &prev.clipVert, guard)
+	for _, cur := range src {
+		dCur := dist(p, &cur.clipVert, guard)
+		if (dPrev >= 0) != (dCur >= 0) {
+			// Always cut from the inside vertex toward the outside one: the neighbour sharing
+			// this edge walks it the other way, and must get the very same point.
+			if dPrev >= 0 {
+				dst = append(dst, lerp(&prev, &cur, dPrev/(dPrev-dCur)))
+			} else {
+				dst = append(dst, lerp(&cur, &prev, dCur/(dCur-dPrev)))
+			}
+		}
+		if dCur >= 0 {
+			dst = append(dst, cur)
+		}
+		prev, dPrev = cur, dCur
+	}
+	return dst
+}
+
+// dist returns the signed distance of v inside clip plane p: negative outside. Its sign agrees
+// with the outcode bits.
+func dist(p int, v *clipVert, guard float32) float32 {
+	switch p {
+	case 0: // Near.
+		return v.z
+	case 1: // Far.
+		return v.w - v.z
+	case 2: // Left.
+		return v.x + float32(guard*v.w)
+	case 3: // Right.
+		return float32(guard*v.w) - v.x
+	case 4: // Bottom.
+		return v.y + float32(guard*v.w)
+	default: // Top.
+		return float32(guard*v.w) - v.y
+	}
+}
+
+// lerp returns the point a fraction t of the way from a to b. The explicit conversions keep the
+// compiler from fusing multiply-adds, so every call computes the same bits from the same input.
+func lerp(a, b *polyVert, t float32) polyVert {
+	l := func(x, y float32) float32 { return x + float32(t*(y-x)) }
+	return polyVert{
+		clipVert: clipVert{l(a.x, b.x), l(a.y, b.y), l(a.z, b.z), l(a.w, b.w)},
+		r:        l(a.r, b.r), g: l(a.g, b.g), b: l(a.b, b.b),
+	}
+}
+
+// outcode returns the planes v lies outside of.
+func (s *Stage) outcode(v clipVert) uint16 {
+	var code uint16
+	gw := float32(s.guard * v.w)
+	if v.x < -v.w {
+		code |= outLeft
+	}
+	if v.x > v.w {
+		code |= outRight
+	}
+	if v.y < -v.w {
+		code |= outBottom
+	}
+	if v.y > v.w {
+		code |= outTop
+	}
+	if v.z < 0 {
+		code |= clipNear
+	}
+	if v.w-v.z < 0 {
+		code |= clipFar
+	}
+	if v.x+gw < 0 {
+		code |= clipLeft
+	}
+	if gw-v.x < 0 {
+		code |= clipRight
+	}
+	if v.y+gw < 0 {
+		code |= clipBottom
+	}
+	if gw-v.y < 0 {
+		code |= clipTop
+	}
+	return code
+}
+
+// project returns the screen position and depth of v, which lies within the near, far and
+// guard-band planes.
+func (s *Stage) project(v clipVert) raster.Vertex {
+	inv := 1 / v.w
+	z := float32(v.z*inv)*65534 + 0.5
+	return raster.Vertex{
+		X: toCoord(float32(float32(v.x*inv)+1) * s.sx),
+		Y: toCoord(float32(1-float32(v.y*inv)) * s.sy),
+		Z: uint16(min(max(z, 0), 65534)),
+	}
+}
+
+// toCoord rounds a subpixel coordinate to nearest, clamped to the rasterizer's range against
+// float rounding at the guard band.
+func toCoord(f float32) int32 {
+	f = min(max(f+0.5, -raster.MaxCoord), raster.MaxCoord)
+	i := int32(f)
+	if float32(i) > f {
+		i-- // Floor for negative values.
+	}
+	return i
+}
+
+// toByte rounds an interpolated colour channel.
+func toByte(f float32) uint8 { return uint8(min(max(f+0.5, 0), 255)) }
+
+// area returns twice the signed area of abc in screen coordinates. Y grows down the screen, so
+// front faces, counterclockwise as seen, have negative area.
+func area(a, b, c raster.Vertex) int64 {
+	return (int64(b.X)-int64(a.X))*(int64(c.Y)-int64(a.Y)) - (int64(b.Y)-int64(a.Y))*(int64(c.X)-int64(a.X))
+}
+
+func (s *Stage) emit(dst Sink, a, b, c raster.Vertex, face color.NRGBA, smooth bool) {
+	s.tri = raster.Triangle{V: [3]raster.Vertex{a, b, c}, Color: face, Smooth: smooth}
+	s.stats.Emitted++
+	dst.Fill(&s.tri)
+}
+
+// List is the store-per-frame [Sink]: it keeps a frame's triangles in a fixed array, 56 bytes
+// each, and fills them into each band. The zero value holds nothing; Configure it.
+type List struct {
+	tris    []raster.Triangle
+	dropped int
+}
+
+// Configure sizes the list for maxTriangles per frame, allocating once, and empties it.
+func (l *List) Configure(maxTriangles int) {
+	if cap(l.tris) < maxTriangles {
+		l.tris = make([]raster.Triangle, 0, maxTriangles)
+	}
+	l.tris = l.tris[:0:maxTriangles]
+	l.dropped = 0
+}
+
+// Reset empties the list for a new frame.
+func (l *List) Reset() {
+	l.tris = l.tris[:0]
+	l.dropped = 0
+}
+
+// Fill implements [Sink]: it keeps a copy of t, or counts a drop when the list is full.
+func (l *List) Fill(t *raster.Triangle) {
+	if len(l.tris) == cap(l.tris) {
+		l.dropped++
+		return
+	}
+	l.tris = append(l.tris, *t)
+}
+
+// Paint fills the kept triangles into the band or tile r was Reset to, in the order received.
+func (l *List) Paint(r *raster.Rasterizer) {
+	for i := range l.tris {
+		r.Fill(&l.tris[i])
+	}
+}
+
+// Len returns how many triangles the list holds.
+func (l *List) Len() int { return len(l.tris) }
+
+// Dropped returns how many triangles did not fit since the last Reset.
+func (l *List) Dropped() int { return l.dropped }

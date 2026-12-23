@@ -46,6 +46,14 @@ type Vertex struct {
 	Color color.NRGBA
 }
 
+// Triangle is a screen-space triangle ready to fill: 56 bytes. It is what a vertex stage hands
+// on, and what a store-per-frame list keeps.
+type Triangle struct {
+	V      [3]Vertex
+	Color  color.NRGBA // Flat colour, used when Smooth is false.
+	Smooth bool        // Blend the vertex colours instead of filling with Color.
+}
+
 // chunk is the most pixels the rasterizer hands to its Target in one call.
 const chunk = 64
 
@@ -122,6 +130,16 @@ func (r *Rasterizer) Flat(a, b, c Vertex, col color.NRGBA) {
 			}
 			r.dst.Span(ly, lx+i, cov, col)
 		}
+	}
+}
+
+// Fill fills t now, with [Rasterizer.Smooth] or [Rasterizer.Flat]. t is only read during the
+// call. With Fill, a Rasterizer is a sink that fills triangles as they come.
+func (r *Rasterizer) Fill(t *Triangle) {
+	if t.Smooth {
+		r.Smooth(t.V[0], t.V[1], t.V[2])
+	} else {
+		r.Flat(t.V[0], t.V[1], t.V[2], t.Color)
 	}
 }
 
@@ -213,6 +231,17 @@ func (r *Rasterizer) setup(t *tri, a, b, c Vertex) bool {
 	if !inRange(a) || !inRange(b) || !inRange(c) {
 		panic("raster: vertex beyond MaxCoord")
 	}
+	// Pixel centres within the bounding box, within the target. Rejecting here first makes a
+	// triangle outside the band cheap, which matters when every band revisits every triangle.
+	minX, maxX := int64(min(a.X, b.X, c.X)), int64(max(a.X, b.X, c.X))
+	minY, maxY := int64(min(a.Y, b.Y, c.Y)), int64(max(a.Y, b.Y, c.Y))
+	t.x0 = max(r.x0, int(ceilDiv(minX-SubPixel/2, SubPixel)))
+	t.x1 = min(r.x0+r.w-1, int(floorDiv(maxX-SubPixel/2, SubPixel)))
+	t.y0 = max(r.y0, int(ceilDiv(minY-SubPixel/2, SubPixel)))
+	t.y1 = min(r.y0+r.h-1, int(floorDiv(maxY-SubPixel/2, SubPixel)))
+	if t.x0 > t.x1 || t.y0 > t.y1 {
+		return false
+	}
 	area := cross(a, b, c)
 	if area == 0 {
 		return false
@@ -223,16 +252,9 @@ func (r *Rasterizer) setup(t *tri, a, b, c Vertex) bool {
 	t.v = [3]Vertex{a, b, c}
 	t.area = area
 	t.e = [3]edge{makeEdge(b, c), makeEdge(c, a), makeEdge(a, b)}
-	minX, maxX := int64(min(a.X, b.X, c.X)), int64(max(a.X, b.X, c.X))
-	minY, maxY := int64(min(a.Y, b.Y, c.Y)), int64(max(a.Y, b.Y, c.Y))
-	// Pixel centres within the bounding box, within the target.
-	t.x0 = max(r.x0, int(ceilDiv(minX-SubPixel/2, SubPixel)))
-	t.x1 = min(r.x0+r.w-1, int(floorDiv(maxX-SubPixel/2, SubPixel)))
-	t.y0 = max(r.y0, int(ceilDiv(minY-SubPixel/2, SubPixel)))
-	t.y1 = min(r.y0+r.h-1, int(floorDiv(maxY-SubPixel/2, SubPixel)))
 	t.ox = floorDiv(int64(a.X), SubPixel)
 	t.oy = floorDiv(int64(a.Y), SubPixel)
-	return t.x0 <= t.x1 && t.y0 <= t.y1
+	return true
 }
 
 func inRange(v Vertex) bool {
