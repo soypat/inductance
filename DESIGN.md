@@ -1,0 +1,895 @@
+# Engine design
+
+This document fixes the architecture of the engine: how time advances, how the simulation stays
+deterministic, where memory comes from, how work is scheduled, how the engine and the game meet,
+and how frames reach the screen. It applies at every stage of the project, from the first prototype
+to shipped games, and to every game built on the engine.
+
+It complements `~/AGENTS.MD`, which governs code style: tiered abstractions, `Configure`/`Reset`,
+usable zero values, slices over maps, no mutable globals, `[]byte` over `string` for variable data,
+panics only for invariants the programmer controls, asynchronous `Start`/`Poll` APIs with blocking
+wrappers built on a backoff. Nothing here repeats those rules; where a section builds on one, it says
+so. If the two documents ever disagree, raise it and fix one of them; do not pick silently.
+
+Most decisions below were taken after studying RecoilEngine, the C++ RTS engine behind Beyond All
+Reason (BAR), which runs about ten thousand units at once at 30 simulation ticks per second. Each
+section states the rule, why it exists, what Recoil does (its "precedent"), and where we deliberately
+differ. Paths prefixed `Recoil:` are relative to the RecoilEngine repository and `BAR:` to the
+Beyond-All-Reason repository; working copies live in `local/` and are not part of this repository.
+
+Contents
+
+1. Using and changing this document
+2. Package tiers
+3. Budgets and limits
+4. The frame model
+5. Sim and view
+6. Determinism
+7. Numbers: fixed point in the sim
+8. Memory
+9. Entities, handles and data
+10. Scheduling and amortization
+11. Spatial structures
+12. Parallelism
+13. Events, commands and scripts
+14. Rendering
+15. UI: kui
+16. Assets and data
+17. Networking, replays and saves
+18. Profiling and testing
+19. Where we optimize and where we stay simple
+20. Managing complexity
+21. Platform tiers
+22. Checklist for a new subsystem
+23. Glossary
+
+---
+
+## 1. Using and changing this document
+
+- Read the section that covers a subsystem before writing or reviewing code in it. Section 22 is the
+  checklist every new subsystem answers before it is merged.
+- A change to this document states what it buys and what it costs, in numbers when numbers exist:
+  milliseconds per tick, bytes per entity, lines of code, platforms affected. Recoil's own rule for
+  breaking changes is the model: "quantify the benefit concretely, not in the abstract"
+  (`Recoil: coding-agents/BACKWARDS_COMPATIBILITY.md`).
+- Delete rules that stop being true instead of adding exceptions on top of them.
+
+## 2. Package tiers
+
+The engine is split the way kui is (section 15):
+
+| Tier | Holds | Allocates | Depends on |
+|---|---|---|---|
+| Leaf packages (`fix`, `render/raster`) | One number family or algorithm over caller-owned memory, with no engine types | Never | Standard library |
+| Root package | Vocabulary only: handles, commands, events, the draw list, HAL and runtime interfaces, the error enum | Never | Standard library, leaf packages |
+| Heapless implementations (a `*2go`-style package) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
+| Runtime packages | The full engine: sim, view, renderer front end, scheduler | Never after `Configure` | Root, heapless tier |
+| `bindings` module (separate `go.mod`) | Adapters to third parties: wgpu-native, browser WebGPU, GLFW, DOM, TinyGo display and input drivers | As the third party does | Root, the third party |
+
+Rules:
+
+- The core module builds with no cgo, under both gc and TinyGo. Only `bindings` touches cgo or
+  platform SDKs, the way pute keeps its WebGPU backend in its own module.
+- The core module's only dependencies are our own pure-Go libraries: kui (UI, section 15) and
+  geometry (`github.com/soypat/geometry`, float math), with geometry's one dependency,
+  `chewxy/math32`. Both build and pass their tests under TinyGo; a new dependency must too, and must
+  state its cost (section 1).
+- Each tier is testable alone, from the bottom up (AGENTS.MD tiers). A heapless implementation is
+  the reference that fancier ones are fuzzed against.
+- Leaf packages sit below every tier, like lneto's protocol packages: anything may import them and
+  they import nothing of the engine. Fixed-point numbers live in `fix`, not in the root package.
+- Errors are a small `uint8` enum of constants that never allocate (`ErrCapacity`, `ErrStaleHandle`,
+  `ErrWouldBlock`, ...), as in kui and lneto.
+
+## 3. Budgets and limits
+
+**Rule: numbers come first.** Every subsystem states its budget before it is built: worst-case time
+per tick or frame at the design point, and bytes per element times configured capacity.
+
+Design points the engine is shaped around (not promises to any particular game):
+
+| Class | Scale | Tick | Memory |
+|---|---|---|---|
+| Desktop | Recoil scale: ~10k entities including buildings, of which ~40% move; a few ×10k projectiles | 30 Hz, draw as fast as the display allows | GBs available, budgeted anyway |
+| Web | Desktop scale minus threads (Go on wasm is single-threaded) | 30 Hz | Hundreds of MB |
+| MCU | A few thousand entities; intrusive's example fits 2500 entities in 140 kB | 30 Hz or lower, configurable | 256 KiB to a few MiB |
+
+Rules:
+
+- **A tick's worst case at the design point fits in half the tick period.** Draw and catch-up need
+  the rest (section 4).
+- **Limits derive from encodings.** Choose ID and field widths first, then derive maxima from them.
+  Recoil's maxima follow from its wire format: unit and feature IDs together must fit 16 bits,
+  team IDs fit 8 (`Recoil: rts/Sim/Misc/GlobalConstants.h`).
+- **Capacity is configured, never discovered.** Every pool, list and buffer gets its size from
+  `Configure`, within the encoding's maximum. Running out is a reported condition (section 8), not a
+  reason to grow.
+- A sizing tool prints what a configuration costs before anything runs, like pute's `samsize`. Reading
+  `main.go` and that output must explain every byte the engine holds.
+
+## 4. The frame model
+
+**Rule: the simulation advances in fixed ticks; drawing runs as often as it can; both run serially
+on one thread.** Parallelism happens inside phases, never between sim and draw.
+
+```
+host loop (owned by the platform: desktop loop, browser animation frame, MCU super loop)
+├── drain platform input (kui events) into the engine
+├── engine.Step(now, input)
+│   ├── for each tick due by `now` (0..N, capped by the catch-up budget):
+│   │       sim.Tick(commands scheduled for that tick)
+│   └── view.Update(alpha)   // interpolation, culling, UI step; alpha in [0,1)
+└── render: build the draw list, submit without blocking, poll earlier submissions
+```
+
+- Zero, one or many ticks run per frame. When the engine falls behind it runs pending ticks in a
+  burst, but a burst is capped so a frame is always drawn. Recoil caps sim catch-up near 500 ms per
+  iteration so draw never starves (`Recoil: coding-agents/ENGINE_PERFORMANCE.md`,
+  `rts/Net/NetCommands.cpp`).
+- **Push-driven, host-owned loop.** The engine has no hidden loop, goroutine or timer. Time enters
+  only as the `now` argument to `Step`, so a test, a replay, a server or a microcontroller drive the
+  same code. This is kui's `Scene.Step(now, events)` applied to the whole engine.
+- **Interpolation.** The sim keeps each moving entity's previous and current transform. The view
+  draws `mix(prev, curr, alpha)`, accepting one tick of visual latency for smooth motion at any frame
+  rate (`Recoil: rts/Sim/Objects/WorldObject.h`, `preFrameTra`). Smooth `alpha` so frames that land
+  just after a tick do not repeat the previous image (Recoil documents this artifact in
+  `rts/Game/Game.cpp`).
+- **Speed factor and pause** scale how many ticks are due per second. Game time never reads the wall
+  clock directly.
+- **Headless** is the same loop without `view.Update` and render: servers, tests, replay benchmarks
+  and MCU builds without a display.
+- **GPU work never blocks the loop.** Submission returns at once; completion is polled. Blocking
+  wrappers exist for tools and wait with a `lneto.BackoffStrategy`-shaped backoff, as pute's
+  `backend.DefaultBackoff` does.
+
+## 5. Sim and view
+
+**Rule: the engine is two worlds with a one-way flow between them.**
+
+| | Sim | View |
+|---|---|---|
+| Owns | The truth: entities, economy, AI state, scripts' state | Interpolated transforms, culling results, effects, UI, audio, camera |
+| Rate | Fixed ticks | Every frame |
+| Numbers | Fixed point (section 7) | `float32` |
+| Determinism | Bit-identical on every peer | Not required |
+| May read | Only sim state and the tick's commands | Sim state (read-only, between ticks) and local input |
+| Writes to the other | Events the view may observe | Commands only |
+| RNG | Synced, seeded, part of sim state | Separate, unsynced |
+| Threads | Gather/apply only (section 12) | Free, as long as there are no races |
+
+Rules:
+
+- **Commands are the only way into the sim.** Local UI, AI players, the network, replays and tests
+  all produce the same command type through the same queue. There is no second path.
+- **Contexts are typed.** Sim code receives a sim context that offers deterministic queries,
+  fixed-point math and the synced RNG. View code receives a read-only view context. The type system
+  enforces what Recoil enforces by running separate Lua states for synced and unsynced code.
+- **Hidden information is filtered at the view edge.** View queries return only what the local
+  player may know (line of sight, radar). In a lockstep game every client holds the full state, so
+  this filter keeps honest UI honest; it does not stop a modified client. BAR's rule is the same:
+  unsynced code must check visibility before showing anything (`BAR: AGENTS.md`).
+- **Commands are untrusted input.** They are validated when they enter the sim (sender, format,
+  ranges, ownership) and invalid ones are dropped and counted. They never panic (AGENTS.MD). BAR
+  treats every `RecvLuaMsg` as hostile for the same reason.
+- **Effects that do not feed back into the sim are view.** Recoil splits projectiles into synced ones
+  (they can change sim state) and unsynced ones (purely visual), and only the unsynced ones run on
+  worker threads (`Recoil: rts/Sim/Projectiles/ProjectileHandler.h`). Decide which side each thing is
+  on when it is designed.
+
+## 6. Determinism
+
+**Rule: the sim is lockstep-ready from the first line.** Given the same initial state and command
+stream, every build on every platform produces bit-identical sim state at every tick.
+
+What that buys: replays and network play are command logs; bandwidth does not grow with entity count;
+tests compare one checksum at tick N; desyncs are detected the tick they happen; snapshots are byte
+copies (section 17).
+
+What it requires:
+
+- **Fixed-point numbers in sim state and sim math** (section 7).
+- **A synced PRNG** whose state is sim state, separate from the view's RNG. Recoil uses PCG32 for
+  both, as separate instances (`Recoil: rts/System/GlobalRNG.h`).
+- **Ordered iteration only.** Arrays in slot order. No maps (already an AGENTS.MD rule), never order
+  by pointer address. Recoil has to carry a `sync_id` on every object just to order sets of pointers
+  deterministically (`Recoil: rts/System/Object.h`); generational indices avoid the problem.
+- **Deterministic allocation order.** The same sequence of creates and deletes yields the same slots.
+  The LAOT's LIFO freelist does.
+- **Parallel work as gather/apply** (section 12): results never depend on scheduling or worker count.
+- **No wall clock, no local state** (player, camera, selection, config) in the sim.
+- **Budgets in deterministic units.** A script's budget is counted in instructions, never in time.
+
+Go hazards that break determinism, all banned in sim code:
+
+| Hazard | Why |
+|---|---|
+| Map iteration | Randomized order |
+| `select` with several ready cases | Random choice |
+| Goroutines without strict handoff | Scheduling order |
+| `time.Now`, `math/rand` global source | Local, unseeded |
+| Float arithmetic | The spec lets the compiler fuse `x*y+z` into an FMA unless written `float32(x*y)+z` (gc fuses on arm64 and others); some `math` functions have per-architecture assembly; TinyGo is another compiler |
+| Float to int conversion of out-of-range values | Implementation dependent: clamp first |
+| Sorting with equal keys and an unstable sort | Use unique keys or a stable sort |
+| Hashing structs with padding | Padding bytes are not guaranteed: assert no padding or hash fields |
+
+Tooling:
+
+- **A checksum every tick** over sim arenas, kept in a ring of the last N ticks. Peers exchange them
+  every few ticks (Recoil: `NETMSG_SYNCRESPONSE`); a mismatch stops the game and dumps state.
+- **A debug sync history**, as Recoil's sync checker keeps a running checksum of every synced
+  assignment (`Recoil: rts/System/Sync/SyncChecker.h`), enabled by build tag.
+- **Golden replays in CI**: recorded matches run headless and compare their final checksum.
+
+## 7. Numbers: fixed point in the sim
+
+**Rule: sim state and sim math use one concrete fixed-point type family. Floats are used freely
+everywhere else.**
+
+Canonical types (a project may add per-quantity types; each documents its unit and range):
+
+```go
+package fix
+
+// Q is a signed scalar with 16 fractional bits: range ±32768, step 1/65536.
+// + - < == are native; Mul and Div are methods because they need a shift.
+type Q int32
+
+// Wide has 32 fractional bits: the exact product of two Q. Accumulate products in it and
+// compare squared distances without rounding.
+type Wide int64
+
+// Angle is a binary angle: 65536 units per turn. Wraps for free, exact, table-friendly.
+type Angle uint16
+```
+
+- `Sqrt`, trigonometry (lookup tables indexed by `Angle`, generated once and committed so that no
+  float runs at init), `Atan2` and vector types live in the leaf package `fix`, tested against
+  `float64` and exact integer references.
+- **Rounding is to nearest, ties away from zero**, so results are mirror symmetric:
+  `(-a).Mul(b) == -(a.Mul(b))`, `Atan2(-y, x) == -Atan2(y, x)`. Mirrored maps then play out the same
+  for both sides. Round-half-up would cost one add less and break that.
+- Builds with `-tags fixcheck` panic on overflow and invalid arguments in every `fix` method: these
+  are programmer-controlled invariants (AGENTS.MD). Release builds wrap, identically on every peer.
+  The native `+` and `-` operators cannot be checked.
+- **Conversion boundaries.** Data authored in decimal is parsed and converted to fixed point at load;
+  parsing and conversion are deterministic. The view converts fixed to `float32` once per visible
+  entity per frame. Nothing else crosses.
+- **Float math outside the sim is geometry's**: `ms3` (vectors, `Mat4`, quaternions, boxes, planes)
+  for camera, transforms, culling and the software backend's vertex stage, `ms2` and `ms1` for 2D and
+  scalars. The engine writes no float vector or matrix types of its own; what it lacks (projection
+  and view matrices, homogeneous transforms, frustum tests) is added to geometry, with tests, when
+  the first engine code needs it. Sim packages never import `ms*` or `md*`: `math32` has
+  per-architecture assembly, so their results may differ between peers. geometry's `i2` and `i3`
+  use `int`, 32 bits on microcontrollers and 64 on desktops, so they hold view-side indices only.
+- **`fix` moves into geometry** as its fixed-point family once the sim's first users (movement,
+  grids) have settled its API. Until then it stays in the engine, where it can change without a
+  second repository's commits and version bumps.
+
+Why fixed point rather than deterministic floats:
+
+- Go avoids the two main reasons streflop exists in C++ (x87 and fast-math flags), but FMA fusion,
+  per-architecture `math` assembly, a second compiler (TinyGo) and soft-float MCUs remain. Each one
+  silently desyncs a lockstep game.
+- Integer arithmetic is defined identically by the Go spec on every target, including wrap-around.
+- Integer math is deterministic on the GPU as well; float math is not, across vendors. Fixed point
+  keeps the door open to sim work in compute shaders.
+- On a microcontroller without an FPU, fixed point is 10 to 50 times faster than soft-float. On a
+  64-bit host, add, subtract and multiply cost the same as float; division and trigonometry cost
+  more and are kept out of hot loops (compare squared distances, use binary angles).
+
+What it costs: every quantity needs a range and precision decision (squared distances need `Wide`);
+multiplication and division are method calls; we write our own sqrt, trig and physics instead of
+using float libraries.
+
+**No float/fixed abstraction.** A generic number interface (`Engine[F Float]` over a method set such
+as `Add`, `FMA`) was considered and rejected. Go calls methods on type parameters through dictionaries
+and generally does not inline them, so every arithmetic operation in the hottest loops becomes an
+indirect call. Every sim type would become generic. And the float and fixed instantiations would
+still round differently: two games, a doubled test matrix. A build-tag type switch is free at run
+time but has the same two-games problem.
+
+## 8. Memory
+
+AGENTS.MD already requires static, known allocations made up front, `Configure`/`Reset` that reuse
+memory, and `[]byte` over `string`. This section adds what an engine needs on top.
+
+**Rule: zero allocations per tick and per frame in steady state.** Allocation happens at startup,
+in `Configure`, between matches (`Reset`), and in tools. CI enforces it: `testing.AllocsPerRun` over
+`Step` after warm-up, and a headless replay benchmark that checks `runtime.MemStats.Mallocs` does not
+move. With no steady-state allocation the garbage collector has nothing to do.
+
+This is stricter than Recoil. Recoil pools its churniest objects (units, features, projectiles,
+weapons) in static arrays on 64-bit builds, but uses standard containers and a replaced general
+allocator (mimalloc) everywhere else (`Recoil: rts/System/MemPoolTypes.h`,
+`rts/System/MemoryOverride.cpp`). We do not have a fast general allocator to lean on, and we run on
+microcontrollers.
+
+Lifetimes. Every buffer belongs to exactly one:
+
+| Lifetime | Reset when | Examples |
+|---|---|---|
+| Engine | Process exit | GPU device, pipelines, worker pool, def tables of a loaded content set |
+| Match | `Reset` between matches | Entity arenas, grids, path caches, script state arena |
+| Tick scratch | Start of each tick | Commands for the tick, events, query results, gather outputs |
+| Frame scratch | Start of each frame | Draw list, upload staging, debug geometry, UI draw list |
+| Worker scratch | Owned by one worker index | Per-worker query vectors, per-worker search state |
+
+Rules:
+
+- **Arenas are pointer-free.** No pointers, strings, slices, maps, interfaces or funcs inside arena
+  element types. The GC then never scans them (intrusive measured a 200k-node arena marking in 86 µs
+  against 10 ms for the pointer tree), and snapshots are byte copies.
+- **Overflow is reported, not grown.** A full buffer makes the operation return false or a sentinel
+  and increments a counter the profiler shows (kui's `Scene.Errors`, `DrawList.Need` and sticky `Err`
+  are the model). Each such counter has a documented consequence: dropped particle, delayed path,
+  rejected command.
+- **Scratch is borrowed by index, never by pointer kept across calls.** Recoil hands out query
+  vectors from a fixed per-thread cache of three and takes them back when the query object goes out
+  of scope (`Recoil: rts/Sim/Misc/QuadField.h`, `QueryVectorCache`).
+- **The microcontroller build is the same code with smaller `Configure` numbers.** Recoil does the
+  same at a smaller scale: on 32-bit builds its pools switch from fully static arrays to fixed-size
+  chunks allocated on first use (`Recoil: rts/Sim/Units/UnitMemPool.h`).
+
+## 9. Entities, handles and data
+
+**Rule: entities are slots in pointer-free arenas, named by generational handles.**
+
+- **Handles, not pointers.** A handle is a slot index plus a generation; a stale handle resolves to
+  the null sink and reads as empty (intrusive's contract). kui's `Handle` (24-bit index, 8-bit
+  generation) and the LAOT's `uint32` generation follow the same idea.
+- **Store indices in data, resolve to handles when walking.** Never store an `LAOTRef` or any pointer
+  in an arena element (intrusive's rule).
+- **No death-dependence graphs.** Recoil objects register "death dependences" on each other (around
+  thirty dependence types) so that a dying object can null out every raw pointer to it, and the
+  dependency callbacks can recursively create new objects during destruction
+  (`Recoil: rts/System/Object.h`, `rts/System/MemPoolTypes.h`). Generational handles remove the whole
+  mechanism: whoever holds a handle checks it when using it.
+- **Deferred deletion.** Killing an entity marks it dying; it is freed at the start of the next tick.
+  All handles stay readable for the rest of the tick in which it died (`Recoil:
+  rts/Sim/Units/UnitHandler.cpp`, `unitsToBeRemoved`).
+- **Delayed slot reuse where generations are narrow.** Recoil returns freed unit IDs to a holding list
+  that is only recycled when fresh IDs run out (`Recoil: rts/Sim/Misc/SimObjectIDPool.cpp`). With an
+  8-bit generation, reuse a slot as late as possible (FIFO), so a generation does not wrap while
+  stale handles are still around. A 32-bit generation can use a LIFO freelist.
+- **Hierarchy goes in a LAOT.** Transports and cargo, containers, attachments and model piece trees
+  are trees of things; the LAOT gives them constant-time moves and safe deletion of subtrees.
+
+**Defs, kinds and variety.**
+
+- **Defs are immutable tables loaded at `Configure`.** An entity holds a small `DefID`. Fields that
+  hot code reads every tick are copied into the entity or into a flat per-def table at load. BAR's
+  guide says it outright: reading def tables is slow, so cache the fields you need when loading
+  (`BAR: AGENTS.md`, `CONTRIBUTING.md`).
+- **Variety comes from data first, kinds second, scripts third.** BAR has hundreds of unit types, yet
+  Recoil has only three subclasses of its unit class (builder, factory, extractor building;
+  `Recoil: rts/Sim/Units/UnitMemPool.h`). Almost all variety lives in def data.
+- **Kinds are an enum and a `switch`, not a class hierarchy.** Recoil's hot loops call virtual
+  methods per unit across a deep hierarchy (object, world object, solid object, unit, ...). We switch
+  on a kind over arrays, which the compiler can inline and the branch predictor can learn.
+- **Dense per-system lists for sweeps.** Each system iterates a packed list of the handles it cares
+  about (moving units, animating pieces, live projectiles), removing with swap-remove. Recoil's
+  `FreeListMapCompact` is a dense array plus a key-to-position map
+  (`Recoil: rts/System/FreeListMap.h`). Keep a back-index in the entity when removal is frequent; a
+  linear search is fine when it is rare (Recoil finds a dying unit in `activeUnits` with `std::find`).
+- **No generic ECS library.** Recoil bolted EnTT onto a few hot systems late in its life (movement,
+  economy, pathing). We start with plain arrays per system and get the same benefit without a
+  framework.
+- **Array of structs by default.** Split hot and cold fields, or go to struct of arrays, only for the
+  one or two loops a profile names.
+
+## 10. Scheduling and amortization
+
+**Rule: an idle entity costs nothing per tick.** At Recoil scale about 60% of entities are buildings
+that do almost nothing most ticks. Only entities in an active set (moving, animating, firing, with
+pending events) are visited every tick.
+
+- **Rate tiers.** Work runs every tick, every 3, every 15 or every 30 ticks, with offsets so heavy
+  tiers do not land on the same tick. Recoil names these in one header with explicit tick offsets
+  per system (`Recoil: rts/System/Ecs/SlowUpdate.h`).
+- **Staggered slow updates.** Periodic per-entity work is spread across its period. Recoil updates
+  `len(active)/15 + 1` units per tick from a moving cursor (`Recoil: rts/Sim/Units/UnitHandler.cpp`,
+  `SlowUpdateUnits`), and elsewhere uses `(tick + id) % period == 0`. The cursor spreads load evenly
+  even when IDs cluster; the modulo needs no state. BAR's game code staggers the same way.
+- **Rate limits on expensive requests.** A unit may request a new path at most once every N ticks
+  (BAR sets `pfRepathMaxRateInFrames = 150`).
+- **Staleness is declared.** Every derived value states how stale it may be. Recoil recomputes model
+  bounding volumes in slow updates because "they don't have much of an effect if updated late-ish".
+- **New entities start next tick.** Things created during an update loop get their first update on
+  the next tick, so loops never chase a growing list.
+- **Fidelity knobs belong to the game.** The engine exposes resolutions and rates through `Configure`;
+  the game picks its trade-off. Recoil exposes line-of-sight map resolution as a mip level; its
+  default is 1 and BAR runs at 3, an eighth of the resolution in each axis, for speed
+  (`BAR: gamedata/modrules.lua`).
+
+## 11. Spatial structures
+
+**Rule: uniform grids first.** A family of grids whose cell sizes are powers of two of one base
+square, each subsystem picking its own resolution.
+
+Recoil's family: an 8-unit heightmap square, a 16-unit build grid, 128-unit cells for proximity
+queries (`QuadField`), line-of-sight and radar maps at configurable mip levels, and 16-square blocks
+for pathfinding damage tracking (`Recoil: rts/Sim/Misc/GlobalConstants.h`, `QuadField.h`,
+`rts/Sim/Path/QTPFS/PathManager.h`).
+
+- **Incremental maintenance.** An entity moves between cells only when it crosses a boundary; grids
+  are never rebuilt per tick.
+- **Deduplicate with stamps, not sets.** A query bumps a counter and stamps each entity it visits;
+  an entity whose stamp equals the counter was already visited. Recoil keeps one stamp per worker
+  thread (`Recoil: rts/Sim/Misc/QuadField.cpp`, `mtTempNum`). No clearing, no hash set.
+- **Coarse counts for early rejection.** Recoil keeps per-team unit counts on coarser cells so "are
+  there enemies near here?" usually answers without touching a unit (`MayHaveEnemyUnits`).
+- **Share and memoize expensive results.** Line of sight is a reference-counted grid. A sight
+  footprint is computed by ray casting once and shared by every unit with the same cell, radius,
+  team and height. Footprints are stored run-length encoded, kept in a cache after release, and
+  removed with a delay after death (`Recoil: rts/Sim/Misc/LosHandler.h`). Path requests with the same
+  endpoints and movement class share one search (`QTPFS` shared paths).
+- **Trees only for sparse hierarchical data.** Recoil's quadtree pathfinder uses a tree because
+  regions of equal cost are large and few. Containment and attachment use the LAOT.
+
+## 12. Parallelism
+
+AGENTS.MD makes the lowest tiers single-threaded. The engine stays that way except where a profile
+demands otherwise.
+
+**Rule: parallelize only homogeneous hot loops, as gather/apply.** In the whole of Recoil there are
+about fifty parallel-for sites; everything else is single-threaded.
+
+- **Gather/apply.** A parallel phase only reads shared state and writes per-entity or per-worker
+  outputs. A single-threaded phase then applies those outputs in canonical order. Recoil's ground
+  movement is the reference: parallel path-plan and position phases, parallel collision detection that
+  records collision events per unit, then a single-threaded pass that applies the events in order,
+  because they change synced state (`Recoil: rts/Sim/MoveTypes/Systems/GroundMoveSystem.cpp`).
+- **Results do not depend on worker count.** Each item writes only its own slot; reductions run in a
+  fixed order. pute's `par.Pool` gives bit-identical results for any number of workers; the engine
+  holds the same bar.
+- **One fixed pool, from `Configure`.** Workers are spawned once and stopped at shutdown; running a
+  loop on them spawns and allocates nothing (pute `par.Pool`). Zero workers is a valid configuration
+  and runs the same code serially: that is the web and MCU path. Recoil's thread pool compiles to
+  single-threaded stubs when threading is disabled (`Recoil: rts/System/Threading/ThreadPool.h`).
+- **Background jobs own their state.** Recoil's pathfinder searches on idle workers in the
+  background because each worker has its own search state, independent of sim state.
+- **View work may run freely in parallel** (culling, interpolation, effects) as long as there are no
+  data races; it does not need to be deterministic.
+- **Order that scripts can observe is part of the contract.** Recoil accepted parallel unit movement
+  (a large win that no game could observe) and refuses to parallelize per-unit updates because games
+  observe their order (`Recoil: coding-agents/BACKWARDS_COMPATIBILITY.md`). Decide early what order
+  scripts see, then never parallelize across it.
+
+## 13. Events, commands and scripts
+
+### 13.1 Events
+
+- **Event kinds are an enum** with `stringer` names. Payloads are fixed-size values (kind, tick,
+  subject handle, other handle, a few integer parameters), so events live in arrays. Recoil lists
+  close to two hundred events in one X-macro file (`Recoil: rts/System/Events.def`).
+- **Pay only for what is subscribed.** Each event kind has a subscriber list; nobody is called for an
+  event they did not ask for (`Recoil: rts/System/EventHandler.h`).
+- **Per-def watch masks** gate expensive per-entity events. In Recoil a game must opt in per unit
+  type before collision and similar callbacks fire (`SetWatchUnit`, `SetWatchWeapon`).
+- **Events produced in parallel phases are deferred** to per-entity or per-worker buffers and
+  dispatched in a single-threaded phase in canonical order (Recoil's movement `issue_events` and its
+  deferred script callins).
+- **Veto hooks** (synchronous "may this happen?" calls into scripts) are rare and expensive. Prefer a
+  command that the engine validates.
+
+### 13.2 Commands
+
+Commands are the single input path into the sim (section 5): fixed-size, binary, stamped with the
+tick they apply to, validated on entry. They are also the unit of replay and of network traffic.
+
+### 13.3 Scripts: the engine/game seam
+
+The engine provides mechanism; the game provides policy. In BAR, policy is over three hundred Lua
+widgets (UI, view) and over three hundred Lua gadgets (game rules, sim) on top of Recoil. Our seam is
+an interface that compiled Go, a bytecode VM or WASM can implement, with hot reload, sandboxing and
+coroutines as capabilities whose cost the game developer configures.
+
+```go
+package script
+
+// ID names a script. 0 is the null script: it runs nothing and never fails.
+type ID uint16
+
+// Runtime hosts scripts, sandboxes them and swaps their code. It owns all script code, names and
+// coroutine stacks, reserved by its concrete Configure. Nothing here allocates.
+type Runtime interface {
+	// NumScripts returns one past the highest valid ID.
+	NumScripts() int
+	// Script returns the script for id. IDs are stable per name across Reload; the ID of a
+	// removed script resolves to the null script.
+	Script(id ID) Script
+	// Reload re-reads the source given to Configure. Called by the engine between ticks only.
+	// All or nothing: on error the old scripts keep running. Reuses Configure's memory.
+	Reload() error
+	// Caps reports what this runtime supports.
+	Caps() Caps
+}
+
+// Script is one program. Every method but Run is called at load and reload only.
+type Script interface {
+	// Info returns what the engine needs to schedule the script: subscribed events, update
+	// period, state words per instance, whether it uses coroutines. A value: no ownership.
+	Info() Info
+	// AppendName appends the script's name to dst and returns it. The caller owns dst.
+	AppendName(dst []byte) []byte
+	// WriteHash writes the bytes that define the script's behaviour: bytecode, a WASM module,
+	// or a build version for compiled Go. The engine owns h and picks the algorithm.
+	WriteHash(h hash.Hash)
+	// Run runs every instance in batch. batch and each instance's state are engine-owned and
+	// valid only during the call. The script reads the world and appends commands through c only.
+	Run(c *Ctx, batch []Instance)
+}
+
+// Instance is one entity running one script. It lives in the engine's pointer-free sim arena.
+type Instance struct {
+	Self   Handle // the entity
+	Script ID
+	State  Span   // words in the engine's state arena; survive reload, snapshot and replay.
+	Events Span   // this tick's events for the instance, in the tick event buffer.
+	Wake   uint32 // tick at which a sleeping coroutine resumes; 0 if not sleeping.
+	Co     uint16 // coroutine slot in the runtime; 0 if none.
+}
+
+type Caps uint8
+
+const (
+	CapHotReload  Caps = 1 << iota // Reload can change code.
+	CapCoroutines                  // scripts may sleep and wait inside Run.
+	CapSnapshot                    // coroutine state can be saved and restored as data.
+)
+```
+
+Rules and reasons:
+
+- **Entities store a script `ID`, never a func value.** A func value is a pointer: it would make the
+  arena visible to the GC, and it cannot be saved, replayed or sent to a peer.
+- **Scripts do not write the world.** They read through `Ctx`, write their own `State`, and append
+  commands the engine applies after the script phase in canonical order (gather/apply). The order
+  scripts run in within a tick cannot change results, scripts can later run in parallel, and the
+  sandbox has a small surface.
+- **One call per script per tick, with a batch.** The engine keeps a dense instance list per script
+  (as Recoil keeps units per team and def) and puts only instances that have events, reached their
+  `Wake` tick or hit their staggered period into the batch. This matters little for compiled Go and
+  a lot for VM and WASM entry costs; BAR's guide warns that every engine call from Lua has overhead.
+- **Hot math stays in the engine.** Scripts run at event and slow-update granularity. Per-tick,
+  per-entity math belongs to engine systems that switch on kind over arrays.
+- **Ownership.** The runtime owns code, names and coroutine stacks. The engine owns instances, the
+  state arena, the batch, event and command buffers (tick scratch, fixed capacity: a full command
+  buffer makes `Push` return false and is counted), and the hasher.
+- **Hashes are sync data.** The combined script hash goes into the game-start handshake, replay
+  headers and desync reports. Per-script hashes tell a reload which scripts changed.
+- **Several runtimes compose** through a `script.Mux` that implements `Runtime`, in the style of
+  lneto's `udp.Mux`; the high bits of an `ID` pick the runtime.
+- **Budgets are deterministic** (instructions), never time. A compiled-Go script that panics is
+  recovered per `Run`; its instance falls back to the null script and the fault is logged.
+
+**Coroutines and state machines.** The compiled-Go runtime offers two ways to write a script:
+
+- *Batch / state machine*: `func(c *Ctx, batch []Instance)`. Fastest, fully serializable, can run in
+  parallel.
+- *Coroutine*: `func(co *Co, self Instance)` with `co.Sleep(ticks) bool` and
+  `co.Wait(mask) (Event, bool)`; false means the coroutine was cancelled and must return now.
+  Coroutines are a fixed pool of `MaxCoroutines` goroutine-backed workers created at `Configure` with
+  `iter.Pull`, which hands control over directly without the scheduler, much more cheaply than
+  channels, with exactly one side running at a time, so it stays deterministic. Workers are reused;
+  cancellation is a flag that `Sleep` reads. Memory is `MaxCoroutines` goroutine stacks (TinyGo:
+  `-stack-size`). With `MaxCoroutines = 0`, coroutine scripts fail at load. Check that `iter.Pull`
+  works under TinyGo before relying on it on a microcontroller.
+
+What goroutine coroutines cost: two switches per resume (only for instances due this tick); stack
+growth may allocate; and their local variables are invisible to snapshots, checksums and reloads.
+Hence: **state that must survive lives in `Instance.State`; locals are scratch.** On reload, scripts
+whose hash changed have their coroutines cancelled and restarted from the top with `State` intact.
+Saving while compiled-Go coroutines are live falls back to replay fast-forward (section 17), the way
+Recoil rejoins a running game. A VM can keep coroutine stacks as data, as Recoil's animation scripts
+(COB) do with sleeping threads kept in a queue and validated on wake (`Recoil:
+rts/Sim/Units/Scripts/CobEngine.h`); such a runtime reports `CapSnapshot`. A VM may also refuse
+coroutine code when the game wants state machines only.
+
+**Hot reload.** Compiled Go cannot swap its own code: the `plugin` package works on few platforms,
+cannot unload, and does not exist under TinyGo or wasm. The compiled-Go runtime therefore reports no
+`CapHotReload`. Hot reload comes from runtimes that interpret code: an interpreted-Go runtime for
+development (the same source compiled for release; fixed-point integer math makes both
+bit-identical, which a replay checksum verifies), WASM through a pure-Go runtime with a sandbox, or a
+small integer VM that also fits a microcontroller. This document commits to the interface, not to an
+implementation. An interpreter runs roughly 10 to 50 times slower per operation than compiled Go,
+which is one more reason hot math stays in the engine.
+
+In multiplayer, a reload is a command carrying the new combined hash, applied by every peer at the
+same tick; a mismatch is a desync.
+
+## 14. Rendering
+
+**Rule: rendering consumes the sim; it never feeds it.** The pipeline has three stages:
+
+```
+view update (per frame, may run in parallel)
+  interpolate transforms, cull against every camera, choose LOD or icon
+      ↓
+draw list (per frame, flat, backend neutral)
+  items with a sort key (pass, pipeline, material, mesh) and an instance range
+      ↓
+backend (WebGPU or software)
+  executes the sorted list as instanced draws
+```
+
+### 14.1 Culling and LOD
+
+- **Brute force over a flat array.** Recoil tests every unit's bounding sphere against every camera
+  (player, shadow, reflection, refraction), in parallel chunks, and records the result as per-camera
+  bits on the object (`Recoil: rts/Rendering/Units/UnitDrawerData.cpp`). Ten thousand sphere tests
+  take microseconds; no bounding-volume hierarchy is needed at that scale.
+- **Distant entities become icons**, which is the single largest level-of-detail win for top-down
+  games.
+- Visibility for the local player (line of sight) is part of culling: unseen entities are never
+  drawn.
+
+### 14.2 GPU-resident entity data
+
+- **One storage buffer of transforms** for all model instances and pieces. A transform is a
+  quaternion, a translation and a uniform scale: 32 bytes instead of a 64-byte matrix, and easy to
+  interpolate. Each entity gets a range of it (`Recoil: rts/Rendering/Models/ModelsMemStorage.h`).
+- **One storage buffer of fixed-size per-entity blocks** with engine fields (handle, team, health,
+  draw flags) and a fixed number of game-defined slots. Recoil's block is 128 bytes with 16 floats
+  for the game, checked at compile time (`Recoil: rts/Rendering/Models/ModelsMemStorageDefs.h`).
+  Games write single slots on events (BAR's `gl.SetUnitBufferUniforms`), never whole blocks per frame.
+- **Shaders fetch per-entity data by slot.** BAR's overlay shaders (health bars, range rings,
+  highlights) read the engine's per-unit block through an instance attribute holding the slot, and
+  reuse the engine's culling bits (`BAR: luaui/Shaders/*`, `uni[instData.y]`). Positions are never
+  re-uploaded by the game.
+- **Upload only what changed.** A CPU mirror of each buffer carries a dirty mark per element; uploads
+  coalesce dirty runs into spans (`Recoil: rts/Rendering/Common/UpdateList.h`,
+  `rts/Rendering/ModelsDataUploader.cpp`).
+- **We differ: per-entity GPU data changes at sim rate, not frame rate.** Recoil computes interpolated
+  draw positions on the CPU every frame. We upload previous and current transforms when a tick lands
+  and interpolate in the vertex shader with one per-frame uniform (`alpha`). Culling uses the current
+  position with a radius enlarged by the maximum motion per tick.
+- **Layouts are written once, in Go.** Buffer element types are Go structs with size assertions;
+  the WGSL declarations are generated from them with a domain code builder (pute's `gpu.codeBuilder`),
+  as Recoil generates GLSL from its C++ structs.
+
+### 14.3 Retained instance tables
+
+Overlays and effects that track entities (selection rings, health bars, lights, decals) keep a dense
+instance buffer each, updated on events: push on create, swap-remove on destroy, upload only the
+changed element. This is BAR's `InstanceVBOTable` (`BAR: modules/graphics/instancevbotable.lua`),
+the building block its GL4 widgets use instead of drawing each entity every frame.
+
+### 14.4 Immediate-mode drawing
+
+Debug geometry, gizmos and ad-hoc lines use an immediate-mode API that appends to per-frame buffers,
+reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
+`rts/Rendering/GL/RenderBuffers.h`). Immediate interface, retained implementation.
+
+### 14.5 Plan, commit, run
+
+- Every pipeline, bind group layout, buffer and bind group is created in `Configure`. A frame only
+  writes buffers, encodes passes and submits. This is pute's GPU backend: a planning pass records
+  every dispatch's operands and creates bind groups before anything runs; an unplanned operation is an
+  error (`pute/gpu/gpu.go`).
+- **Frames in flight.** Per-frame staging slices are indexed by frame modulo the number of frames in
+  flight, and reused only after the GPU reports completion through `Poll`. Recoil does the same with
+  N-buffered persistently mapped buffers and fences (`Recoil: rts/Rendering/GL/StreamBuffer.h`).
+
+### 14.6 Backends and capabilities
+
+- **WebGPU backend.** Desktop through wgpu-native (as pute does) and the browser's WebGPU from wasm.
+- **Software backend.** Consumes the same draw list and writes a framebuffer for a microcontroller
+  display. Required features: opaque meshes with flat or vertex colour, sprites and icons, and kui
+  draw lists (section 15). Shadows, post-processing and similar are optional and skipped. When RAM
+  cannot hold a full framebuffer (320×240 at 16 bits is 150 KiB), it renders in horizontal bands.
+  World triangles go through `render/raster`: integer subpixel edge functions under the top-left
+  fill rule, a caller-owned 16-bit depth buffer per band, flat or vertex colour, no floats. Painting
+  in bands or tiles gives the same pixels as painting at once. It writes through the same `Target`
+  method set as kui's software painter, so world and UI share each band buffer.
+- **Every optional feature has a capability flag and a documented fallback.** BAR ships a
+  no-geometry-shader version of each shader that uses one (`BAR: AGENTS.md`, `*_nogs` shaders).
+
+## 15. UI: kui
+
+kui (`github.com/soypat/kui`) is the UI library: menus, HUD, buttons, dropdowns, text inputs, file
+browsers. It already runs on WebGPU (`kuiwgpu`), OpenGL (`kuigl`), the web (`kuidom`) and any host
+loop, a microcontroller's included.
+
+Its structure is the template for the engine's package tiers (section 2):
+
+- `kui`: vocabulary and interfaces. Geometry, `Handle`, `Event` with `EventReader`/`EventWriter` and
+  an `EventBuilder` for device drivers, the backend-neutral `DrawList`, `LayoutEngine`, font
+  interfaces, `DirLister`, host `Request`s, a non-allocating error enum.
+- `kui2go`: heapless implementations. `EventSPSC` queue, `LayoutBasic`, `EditLog`, text documents,
+  `AsyncLister`.
+- `kuiscene`: the full UI engine. A retained node tree with layout, hit testing, gesture routing,
+  focus, text editing and painting, driven by `Configure`, `Step(now, events)`, `Events()`,
+  `Paint(drawList)` and `Errors()`.
+- `kuibatch`: turns a `DrawList` into instanced quads and a glyph atlas, in chunks handed to a `Sink`.
+- `bindings`: adapters to GLFW, wgpu, GL, the DOM, fonts and layout engines, in their own module.
+
+What the engine takes directly:
+
+- **Input vocabulary.** Platform drivers build `kui.Event`s with an `EventBuilder` and write them into
+  a `kui2go.EventSPSC`; the engine drains it once per frame.
+- **The UI draw list** is drawn after the world through `kuibatch` on the same WebGPU device. On the
+  software backend, kui's CPU painter (`paint/soft`) paints it into each band after the world
+  rasterizer (section 14.6) has.
+- **Routing.** The UI sees input first; whatever it does not consume goes to world input (picking,
+  camera, selection). UI events become commands; UI never writes the sim.
+
+Lessons the engine copies wherever they apply:
+
+| kui | Engine |
+|---|---|
+| Host owns the loop; time enters only as `Step(now, ...)` | Section 4 |
+| Overflow is reported (`Scene.Errors`, `DrawList.Need`, sticky `Err`) | Section 8 |
+| Caller-owned buffers via `Reset(buf...)` | All tick and frame buffers |
+| Table-driven node kinds (`KindSpec`, at most 32, registered at `Configure`) | Kinds, script registry |
+| One instance layout for one shader (`kuibatch.Instance`) | Section 14.2 |
+| Chunk when full and hand to a `Sink`, never grow | Draw list submission |
+| Non-blocking I/O returning `ErrWouldBlock`, polled by the host | Asset streaming |
+| Side effects requested as data (`Request`: cursor, clipboard, text input) | Platform requests (audio, cursor, IME) |
+| Seeded law tests and fuzzing against a reference (`TestWidgetLaws`, `LayoutBasic` against glay) | Section 18 |
+
+## 16. Assets and data
+
+- **Offline conversion.** Source assets (models, textures, maps, defs) are converted by tools into
+  engine-native binary formats, as pute converts checkpoints once with `tools/convert.py`. The running
+  engine never parses text formats in a hot path.
+- **Formats are versioned** and carry a hash that goes into replay headers.
+- **Names are fixed-size byte arrays** in arena elements (intrusive's `Name [16]byte`), resolved to
+  IDs at load. Runtime lookups use IDs.
+- **Precompute at load whatever hot code reads**, into flat per-def tables (section 9).
+- **Streaming is non-blocking** and polled by the host loop, like kui's `AsyncLister`: the host
+  decides whether I/O runs in goroutines, a thread or a DMA interrupt.
+
+## 17. Networking, replays and saves
+
+- **Lockstep.** The host paces ticks. A peer runs tick `t` only once it holds all commands for `t`.
+  Commands are scheduled a few ticks ahead to hide latency. Only commands travel; state never does
+  (`Recoil: rts/Net/Protocol/NetMessageTypes.h`: `NETMSG_NEWFRAME`, `NETMSG_COMMAND`).
+- **Checksums** are exchanged every few ticks (section 6).
+- **Speed follows the slowest peer.** Peers report load and the host lowers the speed factor before
+  anyone falls too far behind (Recoil's CPU usage reports and speed control).
+- **Widths match the wire.** Handles and IDs are identical on every peer, so commands carry them
+  as-is; their widths are chosen with the wire in mind (section 3).
+- **Transport is abstract**, in lneto's style: the engine does not assume UDP, TCP, WebRTC or a serial
+  link.
+- **Replay = header + command stream.** The header holds engine version, content and script hashes,
+  settings and the seed. Recoil's demos are the recorded server message stream.
+- **Save = snapshot of the sim arenas** plus a header. Because arenas are pointer-free, a snapshot is
+  a byte copy; there is no reflection serializer (Recoil needs its `creg` reflection system because
+  its sim is full of pointers). When a runtime without `CapSnapshot` has live coroutines, saving and
+  rejoining fall back to fast-forwarding a replay, as Recoil rejoins a running game.
+
+## 18. Profiling and testing
+
+- **Timers are an enum**, named with `stringer`, recorded into a per-tick ring. No strings or
+  allocation at run time. Recoil names every phase (`SCOPED_TIMER("Sim::Unit::MoveType")`) and
+  reports sim, update and draw as separate buckets; we keep the same buckets.
+- **Counters** for every capacity overflow and every rate limit hit, shown in an in-game overlay
+  drawn with kui.
+- **Budget assertions** in benchmarks: a tick over budget at the design point fails CI.
+- **Headless replay benchmarks**: recorded matches run without a display and report time per tick
+  (median and worst) and the final checksum. A change that moves the checksum is a behaviour change
+  and is reviewed as one.
+- **Law and fuzz tests** for every data structure, against a simple reference implementation, in the
+  style of intrusive's `Check()` after every mutation and kui's widget laws.
+- **Allocation tests** (section 8).
+
+## 19. Where we optimize and where we stay simple
+
+This is the core trade-off of the engine, read off Recoil's code.
+
+**Rule: complexity is spent in proportion to (calls per tick × entities touched) and to measured
+share of frame time.** Per-tick, per-entity paths get the effort. Per-event and load-time paths stay
+simple, even linear, until a profile says otherwise.
+
+Where Recoil spends complexity, and why it pays:
+
+| Area | What Recoil does | Why it pays |
+|---|---|---|
+| Movement and collision | Parallel gather phases, per-unit event buffers, ordered apply | Every mobile unit, every tick |
+| Projectiles | Static pools, synced/unsynced split, parallel visual updates | Up to 128k, created and destroyed constantly |
+| Line of sight | Reference-counted grids, shared footprints, run-length encoding, mip levels, delayed release | Ray casts are expensive and units move constantly |
+| Proximity queries | Uniform grid, per-thread scratch, stamps, coarse team counts | Every weapon and unit asks every tick |
+| Pathfinding | Background workers with private state, shared paths, damage tracked in blocks | The most expensive single algorithm |
+| GPU upload | One transform buffer, dirty spans, persistent mapping with fences | Every visible model, every frame |
+| Culling | Parallel, per-camera bits, icons | All units, every frame, several cameras |
+| Script boundary | Subscriber lists, per-def watch masks | Per event, per unit |
+| Object churn | Memory pools for units, features, projectiles, weapons | Allocation in the tick is the enemy |
+
+Where Recoil stays simple, and why that is fine:
+
+| Area | What Recoil does | Why it is fine |
+|---|---|---|
+| Threading model | Sim and draw serial on one main thread | No synchronization between them; parallelism only inside phases |
+| Culling | Brute-force sphere tests, no hierarchy | 10k tests cost microseconds |
+| Spatial structure | Uniform grids, not trees | Predictable, cache-friendly, trivial to update |
+| Unit death | Linear `std::find` and erase in the active list | Rare compared to ticks |
+| Unit types | A few classes with virtual methods | Variety lives in data |
+| Cold data | Standard containers and a general allocator | Not in a hot path |
+| Tiny caches | Linear search over three query vectors | n is three |
+| Derived data | Bounding volumes refreshed late | Nobody can see it |
+| Per-unit update | Single-threaded | Games observe the order; compatibility outweighs speed |
+
+Where we deliberately differ from Recoil:
+
+1. No allocation in steady state, instead of pools for hot objects plus a fast general allocator.
+2. Generational handles and deferred deletion, instead of raw pointers and death-dependence graphs.
+3. Pointer-free arenas: saves and snapshots are byte copies, with no reflection serializer.
+4. Fixed-point sim math, instead of floats made deterministic by streflop.
+5. Kind enums and data tables, instead of virtual class hierarchies.
+6. Plain arrays per system, instead of a generic ECS library.
+7. A script runtime interface with declared capabilities, instead of one embedded language.
+8. Per-entity GPU data uploaded at sim rate and interpolated in shaders, instead of per-frame CPU
+   interpolation.
+9. One code base down to microcontrollers: same code, smaller `Configure`, a software backend.
+10. A push-driven engine with a host-owned loop and no hidden goroutines beyond the configured pool.
+
+## 20. Managing complexity
+
+The working style follows Casey Muratori's.
+
+- **Write the usage code first.** Design an API from the call site that needs it, then implement it.
+- **Compress semantically, after repetition.** Extract a function or type when the second or third
+  real instance appears, shaped by those instances, not before.
+- **Non-pessimization before optimization.** Most performance comes from not doing needless work: no
+  allocation in loops, no virtual call per element, no string formatting in hot paths, no per-frame
+  re-upload of unchanged data. Optimize further only where a profile points.
+- **Where there is one, there are many.** APIs take batches: `Run(c, batch)`, `DrainEvents(dst)`,
+  instanced draws, gather outputs.
+- **Switch on kind instead of polymorphism in hot loops** ("clean code, horrible performance").
+- **Immediate-mode interfaces over retained implementations.** kui's scene, debug drawing and render
+  submission are easy to call every frame and cheap underneath.
+- **Know the numbers.** Every data structure states its bytes per element (as intrusive's README
+  does); every hot loop knows its nanoseconds per element.
+- **No frameworks.** The only plug-in points are the ones this document names: script runtimes,
+  render backends, HAL adapters, layout engines and fonts through kui.
+- **Every optimization states before and after**, in time and memory, in its change description.
+
+## 21. Platform tiers
+
+| | Desktop | Web | MCU |
+|---|---|---|---|
+| Compiler | gc | gc (wasm) | TinyGo |
+| GPU | WebGPU through wgpu-native | Browser WebGPU | None: software backend |
+| Workers | Configured pool | 0 (wasm is single-threaded) | 0 |
+| Floats | Hardware | Hardware | May be soft-float: sim never uses them |
+| Input | GLFW through kui bindings | DOM through kui bindings | TinyGo drivers writing kui events |
+| Scripts | Compiled Go; interpreting runtimes in development | Compiled Go, WASM | Compiled Go, small VM |
+| Memory | GBs | Hundreds of MB | 256 KiB to a few MiB |
+
+Build tags appear only at HAL edges: GPU, display, input devices, threads. The sim, view and
+renderer front end are identical everywhere.
+
+## 22. Checklist for a new subsystem
+
+Before a subsystem is merged, its design answers:
+
+1. **Budget**: worst-case time per tick or frame at the design point, and how it was measured.
+2. **Capacity**: what it holds, bytes per element, where `Configure` sets the size, which encoding
+   bounds the maximum.
+3. **Memory owner and lifetime** of every buffer (section 8), and what happens on overflow.
+4. **Sim or view**, and which commands or events cross the boundary.
+5. **Determinism**: if sim, how iteration order, numbers and randomness stay deterministic.
+6. **Rate**: every tick, a tier, or staggered; which entities are in its active set; how stale its
+   outputs may be.
+7. **Parallelism**: none, or gather/apply; what order scripts can observe.
+8. **Events** it emits and consumes, and their subscription gates.
+9. **Debug view**: how its state is drawn or counted in the overlay.
+10. **Tests**: law or fuzz tests against a reference, allocation test, and a replay checksum.
+
+## 23. Glossary
+
+- **Tick**: one fixed sim step (30 per second by default).
+- **Frame**: one view update plus draw; any number of ticks per frame.
+- **Sim**: deterministic game state and the code that advances it.
+- **View**: everything local and visual derived from the sim.
+- **Command**: the only input into the sim; replayed and networked.
+- **Event**: something the sim reports to scripts and the view.
+- **Def**: an immutable definition (unit type, weapon type) loaded at `Configure`.
+- **Kind**: a small enum that selects engine behaviour by `switch`.
+- **Handle**: a slot index plus a generation; stale handles resolve to the null sink.
+- **Arena**: a pointer-free array of elements with a lifetime from section 8.
+- **Active set**: the dense list of entities a system visits each tick.
+- **Gather/apply**: a parallel read-only phase followed by an ordered single-threaded write phase.
+- **Runtime**: an implementation of `script.Runtime`, such as compiled Go, a VM or WASM.
