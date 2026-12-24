@@ -46,6 +46,43 @@ func (t Transform) Apply(p ms3.Vec) ms3.Vec {
 	return ms3.Add(t.Rot.Rotate(ms3.Scale(t.Scale, p)), t.Position())
 }
 
+// Lerp returns the transform a fraction f of the way from t to b. Position and scale move
+// linearly; the rotation takes the shorter arc, linearly interpolated and normalized, as the
+// GPU backend's vertex shader does.
+func (t Transform) Lerp(b Transform, f float32) Transform {
+	if t.Rot.Dot(b.Rot) < 0 {
+		b.Rot = b.Rot.Scale(-1) // The same rotation, on t's side of the quaternion sphere.
+	}
+	l := func(x, y float32) float32 { return x + f*(y-x) }
+	return Transform{
+		Rot:   ms3.QuatNlerp(t.Rot, b.Rot, f),
+		Pos:   [3]float32{l(t.Pos[0], b.Pos[0]), l(t.Pos[1], b.Pos[1]), l(t.Pos[2], b.Pos[2])},
+		Scale: l(t.Scale, b.Scale),
+	}
+}
+
+// Poses gives the transform with which an instance slot is drawn this frame. It is how a
+// backend that places models on the CPU learns where they are; implementations must not
+// allocate.
+//
+// [PoseTable] is the standard implementation, laid out as the GPU backend's transform buffer.
+// A game may instead compute poses from its own state, for example converting a fixed-point
+// simulation's positions only for the instances it draws, which needs no table at all.
+type Poses interface {
+	Pose(slot uint32) Transform
+}
+
+// PoseTable holds the transform of every slot at the last two simulation ticks, 64 bytes per
+// slot, and draws them interpolated. The caller owns the slices; passing the same slice as both
+// draws it as is.
+type PoseTable struct {
+	Prev, Curr []Transform
+	Alpha      float32 // Fraction of a tick past Prev: 0 draws Prev, 1 draws Curr.
+}
+
+// Pose implements [Poses].
+func (t *PoseTable) Pose(slot uint32) Transform { return t.Prev[slot].Lerp(t.Curr[slot], t.Alpha) }
+
 // Camera is a perspective or orthographic camera. It is plain data owned by the view: orbiting,
 // panning and zooming are game policy that edits it.
 type Camera struct {

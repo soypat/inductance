@@ -132,7 +132,7 @@ func paint(t *testing.T, cam render.Camera, w, h int, depth bool, items ...item)
 		t.Fatal(err)
 	}
 	var l List
-	l.Configure(4096)
+	l.Reset(make([]raster.Triangle, 4096))
 	st.Begin(cam.ViewProj(float32(w) / float32(h)))
 	for _, it := range items {
 		st.Draw(it.m, it.t, &l)
@@ -368,7 +368,7 @@ func TestSinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	var l List
-	l.Configure(4096)
+	l.Reset(make([]raster.Triangle, 4096))
 	st.Begin(cam.ViewProj(float32(w) / float32(h)))
 	for _, it := range items {
 		st.Draw(it.m, it.t, &l)
@@ -413,6 +413,122 @@ func TestSinks(t *testing.T) {
 	}
 }
 
+// TestSubmit checks that a draw list draws each item's mesh at its slot's pose, in list order:
+// without a depth buffer the last triangle drawn on a pixel decides its colour.
+func TestSubmit(t *testing.T) {
+	const w, h = 53, 41
+	cam := render.Camera{Eye: ms3.Vec{X: 3, Y: -7, Z: 4}, Target: ms3.Vec{Y: 1}, Up: ms3.Vec{Z: 1}, FovY: 1.2, Near: 0.2, Far: 40}
+	meshes := []Mesh{*box(1, 1, false, false), *box(0.6, 2, false, true), *quad(-3, -3, 3, 3, color.NRGBA{9, 99, 9, 255})}
+	poses := []render.Transform{
+		at(ms3.Vec{X: -2}),
+		at(ms3.Vec{X: 1, Y: 1}),
+		at(ms3.Vec{Z: -1}),
+		render.NewTransform(ms3.Vec{X: 2, Y: 3, Z: -0.5}, ms3.Rotation(0.5, ms3.Vec{Z: 1}), 0.7),
+		at(ms3.Vec{X: -1, Y: 0.5, Z: 0.5}),
+		render.NewTransform(ms3.Vec{X: 0.5, Y: -1}, ms3.Rotation(1, ms3.Vec{X: 1}), 1.5),
+	}
+	type draw struct{ mesh, slot int }
+	added := []draw{{1, 5}, {0, 4}, {2, 3}, {0, 1}, {1, 0}, {2, 2}}
+	tests := []struct {
+		name string
+		sort bool
+		want []draw // Order of the equivalent Draw calls.
+	}{
+		{"sorted by mesh, then slot", true, []draw{{0, 1}, {0, 4}, {1, 0}, {1, 5}, {2, 2}, {2, 3}}},
+		{"unsorted, in order added", false, added},
+	}
+	var st Stage
+	if err := st.Configure(Config{Width: w, Height: h, MaxVertices: 256}); err != nil {
+		t.Fatal(err)
+	}
+	vp := cam.ViewProj(float32(w) / float32(h))
+	pt := render.PoseTable{Prev: poses, Curr: poses}
+	var dl render.DrawList
+	dl.Reset(make([]render.Item, len(added)))
+	var got, want List
+	got.Reset(make([]raster.Triangle, 1024))
+	want.Reset(make([]raster.Triangle, 1024))
+	for _, tt := range tests {
+		dl.Clear()
+		for _, d := range added {
+			dl.Add(render.NewKey(0, 0, render.MeshID(d.mesh)), uint32(d.slot))
+		}
+		if tt.sort {
+			dl.Sort()
+		}
+		got.Clear()
+		st.Begin(vp)
+		st.Submit(&dl, meshes, &pt, &got)
+		want.Clear()
+		st.Begin(vp)
+		for _, d := range tt.want {
+			st.Draw(&meshes[d.mesh], poses[d.slot], &want)
+		}
+		var r raster.Rasterizer
+		gc, wc := newCanvas(w, h), newCanvas(w, h)
+		r.Reset(gc, 0, 0, nil)
+		got.Paint(&r)
+		r.Reset(wc, 0, 0, nil)
+		want.Paint(&r)
+		if _, most := wc.writeRange(); most < 2 {
+			t.Fatalf("%s: no instances overlap, so the test cannot see the draw order", tt.name)
+		}
+		for i := range wc.pix {
+			if gc.pix[i] != wc.pix[i] || gc.writes[i] != wc.writes[i] {
+				t.Fatalf("%s: pixel (%d, %d) is %v written %d times, want %v written %d times",
+					tt.name, i%w, i/w, gc.pix[i], gc.writes[i], wc.pix[i], wc.writes[i])
+			}
+		}
+	}
+}
+
+// TestSubmitInterpolates checks that Submit draws a PoseTable's slots between their two ticks.
+func TestSubmitInterpolates(t *testing.T) {
+	const w, h = 64, 48
+	// One world unit per pixel, world origin at the screen centre, world +Y up the screen.
+	cam := render.Camera{Eye: ms3.Vec{Z: 10}, Up: ms3.Vec{Y: 1}, OrthoHeight: h, Near: 1, Far: 20}
+	meshes := []Mesh{*quad(-4, -4, 4, 4, color.NRGBA{255, 255, 255, 255})}
+	pt := render.PoseTable{Prev: []render.Transform{at(ms3.Vec{X: -8})}, Curr: []render.Transform{at(ms3.Vec{X: 8})}}
+	tests := []struct {
+		alpha    float32
+		px0, px1 int // Columns expected covered, [px0, px1), in rows [20, 28).
+	}{
+		{0, 20, 28},
+		{0.5, 28, 36},
+		{1, 36, 44},
+	}
+	var st Stage
+	if err := st.Configure(Config{Width: w, Height: h, MaxVertices: 16}); err != nil {
+		t.Fatal(err)
+	}
+	var dl render.DrawList
+	dl.Reset(make([]render.Item, 1))
+	dl.Add(render.NewKey(0, 0, 0), 0)
+	var l List
+	l.Reset(make([]raster.Triangle, 16))
+	for _, tt := range tests {
+		pt.Alpha = tt.alpha
+		l.Clear()
+		st.Begin(cam.ViewProj(float32(w) / h))
+		st.Submit(&dl, meshes, &pt, &l)
+		dst := newCanvas(w, h)
+		var r raster.Rasterizer
+		r.Reset(dst, 0, 0, nil)
+		l.Paint(&r)
+		for y := range h {
+			for x := range w {
+				want := 0
+				if x >= tt.px0 && x < tt.px1 && y >= 20 && y < 28 {
+					want = 1
+				}
+				if got := dst.writes[y*w+x]; got != want {
+					t.Fatalf("alpha %v: pixel (%d, %d) written %d times, want %d", tt.alpha, x, y, got, want)
+				}
+			}
+		}
+	}
+}
+
 func TestListOverflow(t *testing.T) {
 	const w, h = 32, 24
 	cam := render.Camera{Eye: ms3.Vec{}, Target: ms3.Vec{X: 1, Y: 0.3}, Up: ms3.Vec{Z: 1}, FovY: 1.2, Near: 0.1, Far: 50}
@@ -421,7 +537,7 @@ func TestListOverflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	var l List
-	l.Configure(5)
+	l.Reset(make([]raster.Triangle, 5))
 	st.Begin(cam.ViewProj(float32(w) / float32(h)))
 	st.Draw(box(10, 3, true, false), at(ms3.Vec{}), &l)
 	if l.Len() != 5 || l.Dropped() != st.Stats().Emitted-5 {
@@ -457,15 +573,25 @@ func TestAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	var l List
-	l.Configure(1024)
+	l.Reset(make([]raster.Triangle, 1024))
+	var dl render.DrawList
+	dl.Reset(make([]render.Item, 8))
+	meshes := []Mesh{*room, *cube}
+	pt := render.PoseTable{Prev: []render.Transform{at(ms3.Vec{}), at(ms3.Vec{X: 1})}, Alpha: 0.3}
+	pt.Curr = []render.Transform{at(ms3.Vec{}), at(ms3.Vec{X: 2})}
 	dst := newCanvas(w, 16)
 	depth := make([]uint16, w*16)
 	var r raster.Rasterizer
 	allocs := testing.AllocsPerRun(10, func() {
-		l.Reset()
+		l.Clear()
 		st.Begin(vp)
 		st.Draw(room, at(ms3.Vec{}), &l)
 		st.Draw(cube, at(ms3.Vec{X: 1}), &l)
+		dl.Clear()
+		dl.Add(render.NewKey(0, 0, 1), 1)
+		dl.Add(render.NewKey(0, 0, 0), 0)
+		dl.Sort()
+		st.Submit(&dl, meshes, &pt, &l)
 		r.Reset(dst, 0, 16, depth)
 		l.Paint(&r)
 		st.Draw(cube, at(ms3.Vec{X: 1}), &r) // Replay into the band.

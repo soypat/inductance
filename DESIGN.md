@@ -42,6 +42,7 @@ Contents
 21. Platform tiers
 22. Checklist for a new subsystem
 23. Glossary
+24. Current choices
 
 ---
 
@@ -54,6 +55,10 @@ Contents
   breaking changes is the model: "quantify the benefit concretely, not in the abstract"
   (`Recoil: coding-agents/BACKWARDS_COMPATIBILITY.md`).
 - Delete rules that stop being true instead of adding exceptions on top of them.
+- Sections 2 to 23 are rules for every project at every stage. Concrete choices the current code
+  makes on top of them (encodings, algorithms, measured numbers, pending moves, known limits) go in
+  section 24, each with the condition that would make us revisit it. A choice that proves to be a
+  lasting rule moves up into the body.
 
 ## 2. Package tiers
 
@@ -79,9 +84,6 @@ Rules:
   the reference that fancier ones are fuzzed against.
 - Leaf packages sit below every tier, like lneto's protocol packages: anything may import them and
   they import nothing of the engine. Fixed-point numbers live in `fix`, not in the root package.
-- Rendering follows the same tiers: `render` holds backend-neutral vocabulary (`Camera`,
-  `Transform`) at root level; `render/soft`, the software backend's vertex stage, is a runtime
-  package that allocates its scratch in `Configure`; `render/raster` is a leaf.
 - Errors are a small `uint8` enum of constants that never allocate (`ErrCapacity`, `ErrStaleHandle`,
   `ErrWouldBlock`, ...), as in kui and lneto.
 
@@ -263,14 +265,11 @@ type Angle uint16
   builds `ms3.Vec{X, Y, Z}` from them; geometry's 3D types need no convention of their own.
 - **Float math outside the sim is geometry's**: `ms3` (vectors, `Mat4`, quaternions, boxes, planes)
   for camera, transforms, culling and the software backend's vertex stage, `ms2` and `ms1` for 2D and
-  scalars. The engine writes no float vector or matrix types of its own; what it lacks (projection
-  and view matrices, homogeneous transforms, frustum tests) is added to geometry, with tests, when
-  the first engine code needs it. Sim packages never import `ms*` or `md*`: `math32` has
+  scalars. The engine writes no float vector or matrix types of its own; what it lacks is added to
+  geometry, with tests, when engine code first needs it, as projection, look-at and frustum tests
+  were. Sim packages never import `ms*` or `md*`: `math32` has
   per-architecture assembly, so their results may differ between peers. geometry's `i2` and `i3`
   use `int`, 32 bits on microcontrollers and 64 on desktops, so they hold view-side indices only.
-- **`fix` moves into geometry** as its fixed-point family once the sim's first users (movement,
-  grids) have settled its API. Until then it stays in the engine, where it can change without a
-  second repository's commits and version bumps.
 
 Why fixed point rather than deterministic floats:
 
@@ -580,8 +579,7 @@ Rules and reasons:
   `iter.Pull`, which hands control over directly without the scheduler, much more cheaply than
   channels, with exactly one side running at a time, so it stays deterministic. Workers are reused;
   cancellation is a flag that `Sleep` reads. Memory is `MaxCoroutines` goroutine stacks (TinyGo:
-  `-stack-size`). With `MaxCoroutines = 0`, coroutine scripts fail at load. Check that `iter.Pull`
-  works under TinyGo before relying on it on a microcontroller.
+  `-stack-size`). With `MaxCoroutines = 0`, coroutine scripts fail at load.
 
 What goroutine coroutines cost: two switches per resume (only for instances due this tick); stack
 growth may allocate; and their local variables are invisible to snapshots, checksums and reloads.
@@ -614,11 +612,36 @@ view update (per frame, may run in parallel)
   interpolate transforms, cull against every camera, choose LOD or icon
       ↓
 draw list (per frame, flat, backend neutral)
-  items with a sort key (pass, pipeline, material, mesh) and an instance range
+  one item per visible instance: a sort key (pass, material, mesh) and a slot
       ↓
 backend (WebGPU or software)
   executes the sorted list as instanced draws
 ```
+
+**The draw list** (`render.DrawList`) is frame scratch owned by the caller: one integer item per
+visible instance, never grown, overflow counted.
+
+- **Item = key and slot.** The key orders draws by pass, then material (a pipeline with its
+  bindings; IDs of one pipeline are contiguous), then mesh. The slot names the instance's pose and,
+  on the GPU, its per-instance data (section 14.2). An item never copies a transform: the GPU
+  already holds transforms, uploaded at sim rate. Field widths and limits: section 24.
+- **Items sort as integers, by key and then slot**: deterministic, and pose tables are walked in
+  order. A run of items sharing a key is one instanced draw; the WebGPU backend uploads the run's
+  slots as the instance attribute, as BAR's shaders read `uni[instData.y]`.
+- **Cost.** 8 B per visible instance (80 KB at 10k, 4 KB at 500) and one sort per frame. The sort
+  algorithm and its measurements: section 24.
+- **Poses are a pluggable seam.** CPU backends learn where an instance is through
+  `render.Poses.Pose(slot)`. `render.PoseTable` holds every slot's transform at the last two ticks
+  and interpolates by `alpha` exactly as the vertex shader does: linear position and scale, and a
+  normalized linear interpolation of the rotation along the shorter arc.
+
+  | Poses | Memory | Per drawn instance |
+  |---|---|---|
+  | `*render.PoseTable` | 64 B per slot: 160 KB for 2500 entities | An nlerp: one square root, about 20 flops |
+  | Game-defined, such as reading the fixed-point sim directly | None; converts only visible instances (section 7) | What the game computes, plus one interface call |
+
+  Desktop games and the WebGPU backend use the table. A microcontroller game whose table would not
+  fit uses its own `Poses`.
 
 ### 14.1 Culling and LOD
 
@@ -686,7 +709,7 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
   draw lists (section 15). Shadows, post-processing and similar are optional and skipped. When RAM
   cannot hold a full framebuffer (320×240 at 16 bits is 150 KiB), it renders in horizontal bands.
   World triangles go through `render/raster`: integer subpixel edge functions under the top-left
-  fill rule, a caller-owned 16-bit depth buffer per band, flat or vertex colour, no floats. Painting
+  fill rule, a caller-owned integer depth buffer per band, flat or vertex colour, no floats. Painting
   in bands or tiles gives the same pixels as painting at once. It writes through the same `Target`
   method set as kui's software painter, so world and UI share each band buffer.
 - **Conventions, shared by both backends.** `render.Camera` and `render.Transform` are plain,
@@ -696,27 +719,27 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
   - Matrices multiply column vectors: `MVP = Projection × View × Model`. geometry's `Mat4` stores
     rows, so the WebGPU backend uploads `m.Transpose().Array()`.
   - Front faces are counterclockwise seen from outside, as in glTF.
-  - Software depth is `round(z/w × 65534)`; 65535 is `raster.Far` and is never drawn.
 - **The software vertex stage hands triangles to a pluggable sink.** `soft.Stage` culls each mesh
   by its bounding sphere against the frustum, transforms every vertex once, rejects triangles
   wholly outside one plane, clips the rest, projects them to integer subpixels, culls back faces
   and hands each triangle to a `soft.Sink`. The stage never knows its sink, as lneto's
   `tcp.Handler` never knows its `tcp.Policy`: where triangles are kept is a choice per game and
-  per platform, made without touching the stage. The stage's scratch is 34 bytes per vertex of the
-  largest mesh (16 B clip position, 16 B projected vertex, 2 B outcode): 17 KiB for 512 vertices.
+  per platform, made without touching the stage. Its scratch is sized per vertex of the largest
+  mesh, at `Configure`. `Stage.Submit` consumes a frame's draw list: each item draws
+  `meshes[key.Mesh()]` at `poses.Pose(slot)`.
 
   | Sink | Memory | Vertex work | For |
   |---|---|---|---|
-  | `soft.List`: store per frame | 56 B per triangle (1000 → 56 KiB), fixed at Configure; overflow is counted and dropped | Once per frame. Each band then rejects every stored triangle outside it by its bounding box, about 20 integer operations | Microcontrollers with RAM to spare: the default |
+  | `soft.List`: store per frame | 56 B per triangle (1000 → 56 KiB) in a caller-owned buffer, which can be a static array; overflow is counted and dropped | Once per frame. Each band then rejects every stored triangle outside it by its bounding box, about 20 integer operations | Microcontrollers with RAM to spare: the default |
   | `*raster.Rasterizer`: replay | None per triangle | Repeated for every band: the game calls `Begin` and `Draw` again per band | RAM-starved microcontrollers with an FPU; on soft float the repeated vertex work dominates |
-  | Tile bins (not built) | An index list per tile | Once per frame; tiles painted in parallel by the worker pool, without locks since tiles are disjoint | Desktop software fallback for large scenes |
+  | Tile bins | An index list per tile | Once per frame; tiles painted in parallel by the worker pool, without locks since tiles are disjoint | Desktop software fallback for large scenes |
   | WebGPU backend | GPU buffers (section 14.2) | On the GPU | Desktop and web games |
 
 - **Clipping keeps shared edges watertight.** Triangles are clipped in clip space (Sutherland–
   Hodgman) against the near and far planes and a guard band, never against the screen: the
   rasterizer already clips to its band per pixel. The guard band only keeps projected coordinates
-  inside `raster.MaxCoord`; it sits ⌊2²¹ / (16 · max(W, H))⌋ − 2 half-screens out, about 200 screen
-  widths around a 320×240 screen, so almost no triangle needs it. Each crossing edge is cut from its
+  inside the rasterizer's coordinate range, and lies so far out (section 24) that almost no triangle
+  needs it. Each crossing edge is cut from its
   inside vertex toward its outside one, so the two triangles sharing it compute bit-identical
   points: they walk it in opposite directions. Clipped triangles take their facing from the sign
   of det[x y w] in clip space, which stays valid when vertices lie behind the eye.
@@ -930,3 +953,56 @@ Before a subsystem is merged, its design answers:
 - **Active set**: the dense list of entities a system visits each tick.
 - **Gather/apply**: a parallel read-only phase followed by an ordered single-threaded write phase.
 - **Runtime**: an implementation of `script.Runtime`, such as compiled Go, a VM or WASM.
+
+---
+
+## 24. Current choices
+
+Sections 2 to 23 bind every project at every stage. This section records the concrete choices the
+current code makes on top of them. Each could reasonably change, and each names what would make us
+revisit it. Changing one follows section 1 like any other change and updates its entry here.
+
+- **Where `fix` lives.** In the engine. It moves into geometry as its fixed-point family once the
+  sim's first users have settled its API; until then it changes without a second repository's
+  commits and version bumps. *Revisit when* movement and grids are built on it.
+- **Where the render packages sit.** `render` holds backend-neutral vocabulary (`Camera`,
+  `Transform`, `DrawList`, `Poses`), `render/soft` is a runtime package that allocates its scratch
+  in `Configure`, and `render/raster` is a leaf. Section 2 puts the draw list in the root package:
+  `render` plays that role for rendering until the engine's root package exists. *Revisit when* the
+  root package is created: `render` merges into it or stays its rendering half.
+- **Draw list encoding.** An item is a `uint64`: 4 bits of pass, 12 of material and 16 of mesh in
+  the high half, a 32-bit slot in the low half. Limits: 16 passes, 4096 materials, 65536 meshes,
+  2³² slots. One integer per item makes the sort an integer sort. *Revisit when* a transparent pass
+  needs back-to-front order (that pass would reinterpret the material and mesh bits as quantized
+  depth) or a game reaches a limit.
+- **Draw list sort.** `slices.Sort`: pdqsort, no scratch. Measured on an i5-12400F, filling and
+  sorting 10k items over 200 meshes takes 0.5–0.9 ms, and 500 items 6–9 µs. An LSD radix sort
+  measured 0.17 ms at 10k and no faster at 500; it costs 8 B of scratch per item plus 16 KiB of
+  digit counts. *Revisit when* a profile names the sort: at 10k visible instances it is 3 to 5% of a
+  60 Hz frame.
+- **Pose interpolation.** Rotations use normalized linear interpolation (nlerp) along the shorter
+  arc, which costs the same in WGSL as on the CPU. Slerp's constant angular speed buys nothing over
+  one tick of motion. *Revisit when* entities turn by large angles per tick and visibly speed up
+  mid-tick.
+- **Software depth.** 16 bits per pixel: clip z/w in [0, 1] maps to `round(z/w × 65534)`, and 65535
+  is `raster.Far`, never drawn. Depth grows away from the eye (no reversed Z). Half the memory of
+  32-bit depth on a microcontroller, at the price of precision packed near `Near`, hence the advice
+  to keep Far/Near small. *Revisit when* a scene's Far/Near ratio shows z-fighting; the WebGPU
+  backend chooses its own depth format, where reversed Z with a float buffer is the usual cure.
+- **Software backend limits.** Opaque meshes with flat or vertex colour, no materials:
+  `Stage.Submit` ignores the key's material and draws passes in list order. Mesh indices are
+  `uint16`, so a mesh has at most 65536 vertices. *Revisit when* the software backend needs
+  textures or transparency.
+- **Vertex stage numbers.** The stage's scratch is 34 B per vertex of the largest mesh: 16 B clip
+  position, 16 B projected vertex, 2 B outcode (17 KiB for 512 vertices). geometry's `ms3.Vec` is 16
+  bytes, padded for GPU layouts, so mesh positions cost 16 B per vertex and `render.Transform`
+  stores its position as `[3]float32` to stay 32 bytes. The guard band lies
+  ⌊2²¹ / (16 · max(W, H))⌋ − 2 half-screens out, about 200 screen widths around a 320×240 screen,
+  from `raster.MaxCoord` = 2²⁰ and 16 subpixels per pixel. *Revisit when* the rasterizer's
+  coordinate range or subpixel precision changes.
+- **Triangle sinks built.** `soft.List` (store per frame) and replay through `*raster.Rasterizer`.
+  Tile bins are not built. *Revisit when* a desktop game draws large scenes with the software
+  backend.
+- **Script coroutines on microcontrollers.** The compiled-Go coroutine runtime (section 13.3)
+  relies on `iter.Pull`, not yet verified under TinyGo. *Revisit* before a microcontroller game
+  uses coroutine scripts.

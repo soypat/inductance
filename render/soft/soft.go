@@ -201,6 +201,22 @@ func (s *Stage) Draw(m *Mesh, t render.Transform, dst Sink) {
 	}
 }
 
+// Submit hands dst the triangles of every item of l, in list order: item i draws mesh
+// meshes[Key.Mesh()] placed by poses.Pose(Slot). Sort l first, so that each mesh is looked up
+// once per run. The software backend has no materials, since meshes carry their colours: it
+// ignores Key.Material and draws passes in list order. A mesh or slot out of range panics.
+func (s *Stage) Submit(l *render.DrawList, meshes []Mesh, poses render.Poses, dst Sink) {
+	items := l.Items()
+	for i := 0; i < len(items); {
+		end := l.Run(i)
+		m := &meshes[items[i].Key().Mesh()]
+		for _, it := range items[i:end] {
+			s.Draw(m, poses.Pose(it.Slot()), dst)
+		}
+		i = end
+	}
+}
+
 // clipTriangle clips the triangle of m with vertex indices idx against the planes marked in
 // planes, then hands the fan of the remaining polygon to dst.
 func (s *Stage) clipTriangle(m *Mesh, idx [3]uint16, planes uint16, face color.NRGBA, dst Sink) {
@@ -372,24 +388,26 @@ func (s *Stage) emit(dst Sink, a, b, c raster.Vertex, face color.NRGBA, smooth b
 	dst.Fill(&s.tri)
 }
 
-// List is the store-per-frame [Sink]: it keeps a frame's triangles in a fixed array, 56 bytes
-// each, and fills them into each band. The zero value holds nothing; Configure it.
+// List is the store-per-frame [Sink]: it keeps a frame's triangles, 56 bytes each, in a buffer
+// the caller owns, and fills them into each band. It never grows: a full list drops triangles
+// and counts them. The zero value holds nothing; Reset it with a buffer.
 type List struct {
 	tris    []raster.Triangle
 	dropped int
 }
 
-// Configure sizes the list for maxTriangles per frame, allocating once, and empties it.
-func (l *List) Configure(maxTriangles int) {
-	if cap(l.tris) < maxTriangles {
-		l.tris = make([]raster.Triangle, 0, maxTriangles)
+// Reset makes the list use buf, holding up to cap(buf) triangles, and clears it. A nil buf keeps
+// the current buffer. On a microcontroller buf can be a static array, which then shows in the
+// program's size.
+func (l *List) Reset(buf []raster.Triangle) {
+	if buf != nil {
+		l.tris = buf[:0:cap(buf)]
 	}
-	l.tris = l.tris[:0:maxTriangles]
-	l.dropped = 0
+	l.Clear()
 }
 
-// Reset empties the list for a new frame.
-func (l *List) Reset() {
+// Clear empties the list for a new frame.
+func (l *List) Clear() {
 	l.tris = l.tris[:0]
 	l.dropped = 0
 }
@@ -413,5 +431,5 @@ func (l *List) Paint(r *raster.Rasterizer) {
 // Len returns how many triangles the list holds.
 func (l *List) Len() int { return len(l.tris) }
 
-// Dropped returns how many triangles did not fit since the last Reset.
+// Dropped returns how many triangles did not fit since the last Clear.
 func (l *List) Dropped() int { return l.dropped }

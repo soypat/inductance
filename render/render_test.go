@@ -60,3 +60,36 @@ func TestCamera(t *testing.T) {
 		t.Errorf("orthographic screen position changes with depth: %v then %v", a, b)
 	}
 }
+
+func TestTransformLerp(t *testing.T) {
+	const tol = 1e-5
+	about := func(deg float64, axis ms3.Vec) ms3.Quat { return ms3.Rotation(float32(deg*math.Pi/180), axis) }
+	z, x := ms3.Vec{Z: 1}, ms3.Vec{X: 1}
+	a := NewTransform(ms3.Vec{}, ms3.QuatIdent(), 1)
+	b := NewTransform(ms3.Vec{X: 4, Y: -2, Z: 6}, about(90, z), 3)
+	bNeg := b
+	bNeg.Rot = b.Rot.Scale(-1) // The same rotation as b.
+	tests := []struct {
+		name string
+		a, b Transform
+		f    float32
+		want Transform
+	}{
+		{"start", a, b, 0, a},
+		{"end", a, b, 1, b},
+		{"midpoint", a, b, 0.5, NewTransform(ms3.Vec{X: 2, Y: -1, Z: 3}, about(45, z), 2)},
+		{"negated quaternion, same midpoint", a, bNeg, 0.5, NewTransform(ms3.Vec{X: 2, Y: -1, Z: 3}, about(45, z), 2)},
+		{"symmetric about identity", NewTransform(ms3.Vec{}, about(60, x), 1), NewTransform(ms3.Vec{}, about(-60, x), 1), 0.5, a},
+		// 170° to 190° about z passes through 180°, not back through 0°.
+		{"shorter arc", NewTransform(ms3.Vec{}, about(170, z), 1), NewTransform(ms3.Vec{}, about(-170, z), 1), 0.5, NewTransform(ms3.Vec{}, about(180, z), 1)},
+	}
+	probes := []ms3.Vec{{X: 1}, {Y: 1}, {X: -2, Y: 1, Z: 3}}
+	for _, tt := range tests {
+		got := tt.a.Lerp(tt.b, tt.f)
+		for _, p := range probes {
+			if g, w := got.Apply(p), tt.want.Apply(p); !ms3.EqualElem(g, w, tol) {
+				t.Errorf("%s: interpolated transform moves %v to %v, want %v", tt.name, p, g, w)
+			}
+		}
+	}
+}
