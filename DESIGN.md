@@ -446,12 +446,13 @@ about fifty parallel-for sites; everything else is single-threaded.
   records collision events per unit, then a single-threaded pass that applies the events in order,
   because they change synced state (`Recoil: rts/Sim/MoveTypes/Systems/GroundMoveSystem.cpp`).
 - **Results do not depend on worker count.** Each item writes only its own slot; reductions run in a
-  fixed order. pute's `par.Pool` gives bit-identical results for any number of workers; the engine
-  holds the same bar.
+  fixed order. `par.Pool` (from pute) gives bit-identical results for any number of workers; the
+  engine holds the same bar.
 - **One fixed pool, from `Configure`.** Workers are spawned once and stopped at shutdown; running a
-  loop on them spawns and allocates nothing (pute `par.Pool`). Zero workers is a valid configuration
-  and runs the same code serially: that is the web and MCU path. Recoil's thread pool compiles to
-  single-threaded stubs when threading is disabled (`Recoil: rts/System/Threading/ThreadPool.h`).
+  loop on them spawns and allocates nothing (`par.Pool`). A pool of one worker, the caller, is a
+  valid configuration and runs the same code serially: that is the web and MCU path. Recoil's
+  thread pool compiles to single-threaded stubs when threading is disabled
+  (`Recoil: rts/System/Threading/ThreadPool.h`).
 - **Background jobs own their state.** Recoil's pathfinder searches on idle workers in the
   background because each worker has its own search state, independent of sim state.
 - **View work may run freely in parallel** (culling, interpolation, effects) as long as there are no
@@ -704,10 +705,11 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
 ### 14.6 Backends and capabilities
 
 - **WebGPU backend.** Desktop through wgpu-native (as pute does) and the browser's WebGPU from wasm.
-- **Software backend.** Consumes the same draw list and writes a framebuffer for a microcontroller
-  display. Required features: opaque meshes with flat or vertex colour, sprites and icons, and kui
-  draw lists (section 15). Shadows, post-processing and similar are optional and skipped. When RAM
-  cannot hold a full framebuffer (320×240 at 16 bits is 150 KiB), it renders in horizontal bands.
+- **Software backend.** Consumes the same draw list and writes a framebuffer: a microcontroller's
+  display, or an RGBA image on desktop and web. Required features: opaque meshes with flat or
+  vertex colour, sprites and icons, and kui draw lists (section 15). Shadows, post-processing and
+  similar are optional and skipped. When RAM cannot hold a full framebuffer (320×240 at 16 bits is
+  150 KiB), it renders in horizontal bands.
   World triangles go through `render/raster`: integer subpixel edge functions under the top-left
   fill rule, a caller-owned integer depth buffer per band, flat or vertex colour, no floats. Painting
   in bands or tiles gives the same pixels as painting at once. It writes through the same `Target`
@@ -732,7 +734,7 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
   |---|---|---|---|
   | `soft.List`: store per frame | 56 B per triangle (1000 → 56 KiB) in a caller-owned buffer, which can be a static array; overflow is counted and dropped | Once per frame. Each band then rejects every stored triangle outside it by its bounding box, about 20 integer operations | Microcontrollers with RAM to spare: the default |
   | `*raster.Rasterizer`: replay | None per triangle | Repeated for every band: the game calls `Begin` and `Draw` again per band | RAM-starved microcontrollers with an FPU; on soft float the repeated vertex work dominates |
-  | Tile bins | An index list per tile | Once per frame; tiles painted in parallel by the worker pool, without locks since tiles are disjoint | Desktop software fallback for large scenes |
+  | `soft.Bins`: tile bins | As `soft.List`, plus 4 B per (triangle, tile) pair in a caller-owned buffer, 12 B per tile, and a depth tile per worker (2 B per pixel). A triangle whose pairs do not fit is dropped whole and counted | Once per frame. Binning is a counting sort of the pairs, O(pairs) on one thread; then the worker pool paints the tiles without locks, since tiles are disjoint. Each tile draws its triangles in submission order, so the pixels match `soft.List`'s | Desktop and web |
   | WebGPU backend | GPU buffers (section 14.2) | On the GPU | Desktop and web games |
 
 - **Clipping keeps shared edges watertight.** Triangles are clipped in clip space (Sutherland–
@@ -743,6 +745,10 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
   inside vertex toward its outside one, so the two triangles sharing it compute bit-identical
   points: they walk it in opposite directions. Clipped triangles take their facing from the sign
   of det[x y w] in clip space, which stays valid when vertices lie behind the eye.
+- **A software frame reaches a desktop or browser screen through `bindings`.** The backend paints an
+  RGBA `raster.Image`; a binding shows it, on desktop by a GL texture upload and blit, in the
+  browser on a canvas. The core never imports a window, GL or `syscall/js` (section 2), and the
+  same image can be read back in tests.
 - **Every optional feature has a capability flag and a documented fallback.** BAR ships a
   no-geometry-shader version of each shader that uses one (`BAR: AGENTS.md`, `*_nogs` shaders).
 
@@ -912,7 +918,7 @@ The working style follows Casey Muratori's.
 |---|---|---|---|
 | Compiler | gc | gc (wasm) | TinyGo |
 | GPU | WebGPU through wgpu-native | Browser WebGPU | None: software backend |
-| Workers | Configured pool | 0 (wasm is single-threaded) | 0 |
+| Workers | Configured pool | The caller only (wasm is single-threaded) | The caller only |
 | Floats | Hardware | Hardware | May be soft-float: sim never uses them |
 | Input | GLFW through kui bindings | DOM through kui bindings | TinyGo drivers writing kui events |
 | Scripts | Compiled Go; interpreting runtimes in development | Compiled Go, WASM | Compiled Go, small VM |
@@ -1000,9 +1006,40 @@ revisit it. Changing one follows section 1 like any other change and updates its
   ⌊2²¹ / (16 · max(W, H))⌋ − 2 half-screens out, about 200 screen widths around a 320×240 screen,
   from `raster.MaxCoord` = 2²⁰ and 16 subpixels per pixel. *Revisit when* the rasterizer's
   coordinate range or subpixel precision changes.
-- **Triangle sinks built.** `soft.List` (store per frame) and replay through `*raster.Rasterizer`.
-  Tile bins are not built. *Revisit when* a desktop game draws large scenes with the software
-  backend.
+- **Desktop and web draw with the software backend.** The WebGPU backend is deferred: what it adds
+  is throughput (a CPU left free for the sim, which matters most in single-threaded wasm; effects
+  heavy per pixel; energy), not capability. Its plan is kept in `local/webgpu-plan.md`. *Revisit
+  when* a game needs BAR's scale or per-pixel effects, or software painting crowds the sim out of
+  its tick.
+- **Software tile bins, measured.** The cubes example (about 2400 triangles after culling, 64-pixel
+  tiles, i5-12400F with 6 cores and 12 threads), median per frame:
+
+  | Resolution | Vertex stage | Bin and paint, 1 worker | 4 workers | 12 workers |
+  |---|---|---|---|---|
+  | 960×540 | 0.27 ms | 3.3 ms | 1.1 ms | 1.0–1.6 ms |
+  | 1920×1080 | 0.27 ms | 10.9 ms | 2.9 ms | 1.8 ms |
+
+  The vertex stage and binning run on one thread. *Revisit when* they show in a profile: the vertex
+  stage would then split items across workers, each with its own scratch.
+- **`raster.Image` is RGBA8 only.** kui-use's `soft.Image` would serve, but it is not published.
+  *Revisit when* it is, so the world and the UI share one image type.
+- **`par` is a copy of pute's.** The engine depends only on kui and geometry (section 2). It uses
+  only the standard library and no engine types, like a leaf, but spawns its goroutines and
+  allocates in `Configure`, like a runtime package. It differs from pute's in one place: workers
+  defer a method instead of a closure to recover panics, since TinyGo puts deferred closures on
+  the heap (one allocation per worker per `For`). *Revisit when* pute takes that change, or pute's
+  `par` moves into a module the engine already requires.
+- **Desktop present path: a GL 3.3 core blit.** `presentgl` uploads the image into a texture with
+  `TexSubImage2D` and blits it with `BlitFramebuffer`, nearest filtering, flipping y. That is one
+  copy of 4 B per pixel per frame, from the CPU to the driver. *Revisit when* the WebGPU surface
+  exists: it replaces GL.
+- **Web present path: `putImageData`.** `presentdom` copies the image into a `Uint8ClampedArray`
+  with `js.CopyBytesToJS`, then puts it on a 2D canvas: two copies of 4 B per pixel per frame
+  (about 2 MiB each at 960×540). *Revisit when* the copies show in a profile; a WebGL texture
+  upload, or painting in a worker onto an `OffscreenCanvas`, are the alternatives.
+- **The `bindings` module replaces the engine with `../`.** The repository is not published, so
+  `bindings/go.mod` requires the engine at the zero pseudo-version and replaces it with the parent
+  directory. *Revisit when* the engine is published: require a real version and drop the replace.
 - **Script coroutines on microcontrollers.** The compiled-Go coroutine runtime (section 13.3)
   relies on `iter.Pull`, not yet verified under TinyGo. *Revisit* before a microcontroller game
   uses coroutine scripts.

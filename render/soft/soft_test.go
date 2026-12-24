@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/soypat/geometry/ms3"
+	"github.com/soypat/inductance/par"
 	"github.com/soypat/inductance/render"
 	"github.com/soypat/inductance/render/raster"
 )
@@ -352,17 +353,27 @@ func TestDepth(t *testing.T) {
 	}
 }
 
-// TestSinks checks that every way of storing and painting triangles gives the same pixels.
-func TestSinks(t *testing.T) {
-	const w, h = 53, 41
+// sinkScene returns a camera and items that cover a 53 by 41 screen with smooth and flat
+// meshes, near clipping, overlaps and depth ties.
+func sinkScene() (render.Camera, []item) {
 	cam := render.Camera{Eye: ms3.Vec{X: 3, Y: -7, Z: 4}, Target: ms3.Vec{Y: 2}, Up: ms3.Vec{Z: 1}, FovY: 1.4, Near: 0.2, Far: 40}
-	items := []item{
+	return cam, []item{
 		{box(12, 2, true, false), at(ms3.Vec{})},                        // Room around everything.
 		{box(1, 2, false, true), at(ms3.Vec{X: 1, Y: 1})},               // Smooth cube.
 		{box(0.7, 1, false, false), at(ms3.Vec{X: -2, Y: 4})},           // Flat cube.
 		{box(0.4, 1, false, false), at(ms3.Vec{X: 3, Y: -5.5, Z: 3.5})}, // Close to the eye.
 		{quad(-6, -6, 6, 6, color.NRGBA{9, 99, 9, 255}), at(ms3.Vec{Z: -1})},
+		// Two coincident quads: every pixel is a depth tie, which the first drawn wins, so the
+		// draw order shows.
+		{quad(-3, 1, 1, 4, color.NRGBA{200, 50, 50, 255}), at(ms3.Vec{Z: -0.5})},
+		{quad(-3, 1, 1, 4, color.NRGBA{50, 50, 200, 255}), at(ms3.Vec{Z: -0.5})},
 	}
+}
+
+// TestSinks checks that every way of storing and painting triangles gives the same pixels.
+func TestSinks(t *testing.T) {
+	const w, h = 53, 41
+	cam, items := sinkScene()
 	var st Stage
 	if err := st.Configure(Config{Width: w, Height: h, MaxVertices: 1024}); err != nil {
 		t.Fatal(err)
@@ -582,6 +593,17 @@ func TestAllocs(t *testing.T) {
 	dst := newCanvas(w, 16)
 	depth := make([]uint16, w*16)
 	var r raster.Rasterizer
+	var bins Bins
+	if err := bins.Configure(BinsConfig{Width: w, Height: h, Tile: 16, Workers: 4}); err != nil {
+		t.Fatal(err)
+	}
+	bins.Reset(make([]raster.Triangle, 1024), make([]uint32, 8192))
+	var pool par.Pool
+	if err := pool.Configure(par.Config{Workers: 4}); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Shutdown()
+	frame := raster.NewImage(w, h)
 	allocs := testing.AllocsPerRun(10, func() {
 		l.Clear()
 		st.Begin(vp)
@@ -595,6 +617,9 @@ func TestAllocs(t *testing.T) {
 		r.Reset(dst, 0, 16, depth)
 		l.Paint(&r)
 		st.Draw(cube, at(ms3.Vec{X: 1}), &r) // Replay into the band.
+		bins.Clear()
+		st.Submit(&dl, meshes, &pt, &bins)
+		bins.Paint(&pool, &frame, color.NRGBA{A: 255})
 	})
 	if allocs != 0 {
 		t.Errorf("a frame allocated %v times, want 0", allocs)
