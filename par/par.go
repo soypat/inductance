@@ -174,6 +174,7 @@ func (p *Pool) worker(w int, jobs <-chan *dispatch) {
 // from being handed out and is recorded for the caller.
 func (d *dispatch) run(w int) {
 	defer d.recover() // A method, not a closure: TinyGo allocates deferred closures.
+	// Counted: next grows by grain each chunk and stops at n.
 	for {
 		lo := int(d.next.Add(int64(d.grain))) - d.grain
 		if lo >= d.n || d.panicked.Load() {

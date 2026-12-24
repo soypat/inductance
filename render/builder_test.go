@@ -46,7 +46,7 @@ func TestBuild(t *testing.T) {
 		{"one chunk", hashCuller{}, 100, 1000, 4, 200},
 		{"chunks on one worker", hashCuller{}, 100, 9, 1, 200},
 		{"uneven chunks on workers", hashCuller{}, 1000, 64, 4, 1000},
-		{"a slot per chunk", hashCuller{}, 37, 1, 8, 200}, // Six merge rounds, with odd runs.
+		{"a slot per chunk", hashCuller{}, 37, 1, 8, 200},
 		{"an item per slot fills the list", everySlot{}, 401, 64, 3, 401},
 	}
 	for _, tt := range tests {
@@ -56,7 +56,7 @@ func TestBuild(t *testing.T) {
 		want.Sort()
 
 		var b Builder
-		if err := b.Configure(BuilderConfig{Slots: max(tt.slots, 1), Grain: tt.grain}); err != nil {
+		if err := b.Configure(BuilderConfig{Slots: max(tt.slots, 1), Grain: tt.grain, Workers: tt.workers}); err != nil {
 			t.Fatal(err)
 		}
 		b.Reset(make([]Item, tt.capacity))
@@ -67,7 +67,9 @@ func TestBuild(t *testing.T) {
 		var l DrawList
 		l.Reset(make([]Item, tt.capacity))
 		for pass := range 2 { // Building again rebuilds the same list.
-			b.Build(&pool, &l, tt.slots, tt.c)
+			if err := b.Build(&pool, &l, tt.slots, tt.c); err != nil {
+				t.Fatalf("%s, pass %d: %v", tt.name, pass, err)
+			}
 			if !slices.Equal(l.Items(), want.Items()) || l.Dropped() != 0 {
 				t.Fatalf("%s, pass %d: built %d items, dropped %d; want the %d items of one sorted list",
 					tt.name, pass, l.Len(), l.Dropped(), want.Len())
@@ -90,7 +92,7 @@ func TestBuildOverflow(t *testing.T) {
 	}
 	for _, tt := range tests {
 		var b Builder
-		if err := b.Configure(BuilderConfig{Slots: tt.slots, Grain: tt.grain}); err != nil {
+		if err := b.Configure(BuilderConfig{Slots: tt.slots, Grain: tt.grain, Workers: 1}); err != nil {
 			t.Fatal(err)
 		}
 		b.Reset(make([]Item, tt.capacity))
@@ -109,7 +111,9 @@ func TestBuildOverflow(t *testing.T) {
 		all.Reset(make([]Item, 4*tt.slots))
 		hashCuller{}.Cull(0, tt.slots, &all)
 		for pass := range 2 { // Building again drops and counts the same.
-			b.Build(nil, &l, tt.slots, hashCuller{})
+			if err := b.Build(nil, &l, tt.slots, hashCuller{}); err != nil {
+				t.Fatalf("%s, pass %d: %v", tt.name, pass, err)
+			}
 			if !slices.Equal(l.Items(), want) || l.Len()+l.Dropped() != all.Len() {
 				t.Errorf("%s, pass %d: kept %d and dropped %d of %d, want the first %d of each chunk, sorted",
 					tt.name, pass, l.Len(), l.Dropped(), all.Len(), tt.share)
@@ -120,7 +124,7 @@ func TestBuildOverflow(t *testing.T) {
 
 func TestBuildAllocs(t *testing.T) {
 	var b Builder
-	if err := b.Configure(BuilderConfig{Slots: 1000, Grain: 64}); err != nil {
+	if err := b.Configure(BuilderConfig{Slots: 1000, Grain: 64, Workers: 4}); err != nil {
 		t.Fatal(err)
 	}
 	b.Reset(make([]Item, 2000))
@@ -131,7 +135,8 @@ func TestBuildAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Shutdown()
-	if n := testing.AllocsPerRun(10, func() { b.Build(&pool, &l, 1000, hashCuller{}) }); n != 0 {
-		t.Errorf("Build allocated %v times, want 0", n)
+	var err error
+	if n := testing.AllocsPerRun(10, func() { err = b.Build(&pool, &l, 1000, hashCuller{}) }); n != 0 || err != nil {
+		t.Errorf("Build allocated %v times, want 0; error %v", n, err)
 	}
 }

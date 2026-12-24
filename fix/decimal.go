@@ -71,16 +71,17 @@ func (a Q) AppendFormat(dst []byte) []byte {
 	if f == 0 {
 		return dst
 	}
-	// Five digits always suffice: their step, 1e-5, is less than one unit of Q, 1.53e-5.
-	pow := uint64(1)
-	for n := 1; ; n++ {
-		pow *= 10
-		c := (f*pow + 1<<(FracBits-1)) >> FracBits // f/2^16 rounded to n digits, half up.
-		if (c<<(FracBits+1)+pow)/(2*pow) == f {    // What Parse makes of 0.c: c×2^16/10^n half up.
-			dst = append(dst, '.')
-			return appendUint(dst, c, n)
-		}
+	// Five digits always suffice: their step, 1e-5, is less than one unit of Q, 1.53e-5, and the
+	// tests format every fraction. So the loop stops at five without checking the fifth.
+	const maxDigits = 5
+	n, pow := 1, uint64(10)
+	c := (f*pow + 1<<(FracBits-1)) >> FracBits                // f/2^16 rounded to n digits, half up.
+	for n < maxDigits && (c<<(FracBits+1)+pow)/(2*pow) != f { // What Parse makes of 0.c: c×2^16/10^n half up.
+		n, pow = n+1, pow*10
+		c = (f*pow + 1<<(FracBits-1)) >> FracBits
 	}
+	dst = append(dst, '.')
+	return appendUint(dst, c, n)
 }
 
 // String returns a formatted as by [Q.AppendFormat]. It allocates; use it for debugging.

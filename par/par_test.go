@@ -90,19 +90,19 @@ func TestShutdownStopsGoroutines(t *testing.T) {
 	if err := p.Configure(Config{Workers: 6}); err != nil {
 		t.Fatal(err)
 	}
-	if got := runtime.NumGoroutine(); got != base+5 {
+	if got := goroutines(base + 5); got != base+5 {
 		t.Fatalf("goroutines after Configure: %d, want %d", got, base+5)
 	}
 	// Reconfiguring replaces, never adds to, the goroutines.
 	if err := p.Configure(Config{Workers: 3}); err != nil {
 		t.Fatal(err)
 	}
-	if got := runtime.NumGoroutine(); got != base+2 {
+	if got := goroutines(base + 2); got != base+2 {
 		t.Fatalf("goroutines after reconfigure: %d, want %d", got, base+2)
 	}
 	gen := p.Generation()
 	p.Shutdown()
-	if got := runtime.NumGoroutine(); got != base {
+	if got := goroutines(base); got != base {
 		t.Fatalf("goroutines after Shutdown: %d, want %d", got, base)
 	}
 	if p.Generation() == gen || p.NumWorkers() != 1 {
@@ -113,6 +113,17 @@ func TestShutdownStopsGoroutines(t *testing.T) {
 	p.For(c, 10, 2)
 	if c.hits[9].Load() != 1 || c.badW.Load() {
 		t.Fatal("serial For after Shutdown failed")
+	}
+}
+
+// goroutines waits up to a second for the goroutine count to reach want and returns the
+// last count. An exited worker is still counted for a moment after the pool's WaitGroup
+// lets Shutdown return.
+func goroutines(want int) int {
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+		if n := runtime.NumGoroutine(); n == want || time.Now().After(deadline) {
+			return n
+		}
 	}
 }
 

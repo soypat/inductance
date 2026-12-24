@@ -44,7 +44,10 @@ func main() {
 	report := start
 	for !win.ShouldClose() {
 		glfw.PollEvents()
-		d.Step(int64(time.Since(start)))
+		if err := d.Step(int64(time.Since(start))); err != nil {
+			log.Print(err)
+			return
+		}
 		fbw, fbh := win.GetFramebufferSize()
 		screen.Present(d.Image(), fbw, fbh)
 		win.SwapBuffers()
@@ -60,8 +63,8 @@ func printStats(s demo.Stats, over time.Duration) {
 		return
 	}
 	n := time.Duration(s.Frames)
-	fmt.Printf("%.0f fps, cull %v, vertex %v, paint %v per frame, %d triangles, %d dropped\n",
-		float64(s.Frames)/over.Seconds(), s.Cull/n, s.Vertex/n, s.Paint/n, s.Triangles/s.Frames, s.Dropped/s.Frames)
+	fmt.Printf("%.0f fps, cull %v, vertex %v, paint %v per frame, %d triangles, %d dropped, %d ticks dropped\n",
+		float64(s.Frames)/over.Seconds(), s.Cull/n, s.Vertex/n, s.Paint/n, s.Triangles/s.Frames, s.Dropped/s.Frames, s.TicksDropped)
 }
 
 func check(err error) {

@@ -36,15 +36,18 @@ func main() {
 	report := start
 	var frame js.Func
 	frame = js.FuncOf(func(js.Value, []js.Value) any {
-		d.Step(int64(time.Since(start)))
+		if err := d.Step(int64(time.Since(start))); err != nil {
+			fmt.Println(err) // Stop drawing: no next frame is requested.
+			return nil
+		}
 		if err := canvas.Present(d.Image()); err != nil {
 			panic(err)
 		}
 		if now := time.Now(); now.Sub(report) >= time.Second {
 			if s := d.TakeStats(); s.Frames > 0 {
 				n := time.Duration(s.Frames)
-				fmt.Printf("%.0f fps, cull %v, vertex %v, paint %v per frame, %d triangles\n",
-					float64(s.Frames)/now.Sub(report).Seconds(), s.Cull/n, s.Vertex/n, s.Paint/n, s.Triangles/s.Frames)
+				fmt.Printf("%.0f fps, cull %v, vertex %v, paint %v per frame, %d triangles, %d ticks dropped\n",
+					float64(s.Frames)/now.Sub(report).Seconds(), s.Cull/n, s.Vertex/n, s.Paint/n, s.Triangles/s.Frames, s.TicksDropped)
 			}
 			report = now
 		}

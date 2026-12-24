@@ -26,6 +26,7 @@ type Config struct {
 // Stats sums the work of the frames since the last TakeStats.
 type Stats struct {
 	Frames, Ticks int
+	TicksDropped  int           // Ticks due beyond the catch-up cap, skipped: the sim fell behind.
 	Cull          time.Duration // Culling and building the draw list, on every worker.
 	Vertex        time.Duration // The vertex stage, on every worker.
 	Paint         time.Duration // Binning and painting the tiles, on every worker.
@@ -36,7 +37,10 @@ type Stats struct {
 const (
 	tickRate = 30 // Simulation ticks per second.
 	tickNS   = int64(time.Second) / tickRate
-	spacing  = 3 // World units between cubes.
+	// maxCatchUp is the most ticks one Step runs, so that a frame is drawn even after a stall
+	// (a dragged window, a laptop waking up). Time due beyond it is dropped.
+	maxCatchUp = 4
+	spacing    = 3 // World units between cubes.
 )
 
 // Meshes of the scene, by MeshID.
@@ -91,7 +95,7 @@ func (d *Demo) Configure(cfg Config) error {
 	copy(d.poses.Prev, d.poses.Curr)
 	// One item per visible slot: the Builder's shares of a list of n items never overflow.
 	d.list.Reset(make([]render.Item, n))
-	if err := d.builder.Configure(render.BuilderConfig{Slots: n, Grain: 512}); err != nil {
+	if err := d.builder.Configure(render.BuilderConfig{Slots: n, Grain: 512, Workers: cfg.Workers}); err != nil {
 		return err
 	}
 	d.builder.Reset(make([]render.Item, n))
@@ -138,12 +142,20 @@ func (d *Demo) TakeStats() Stats {
 }
 
 // Step advances the scene to now, in nanoseconds of any monotonic clock, and paints a frame:
-// every tick due runs first, then the frame is drawn between the last two ticks.
-func (d *Demo) Step(now int64) {
+// the ticks due run first, at most maxCatchUp of them, then the frame is drawn between the last
+// two ticks. It returns an error only when rendering hits a bug that it caught.
+func (d *Demo) Step(now int64) error {
 	if !d.began {
 		d.began, d.start = true, now
 	}
-	for due := (now - d.start) / tickNS; d.tick < due; {
+	due := (now - d.start) / tickNS
+	if behind := due - d.tick; behind > maxCatchUp {
+		// Drop what the cap leaves: the sim runs late from here on, instead of in a burst.
+		d.start += (behind - maxCatchUp) * tickNS
+		d.stats.TicksDropped += int(behind - maxCatchUp)
+		due = d.tick + maxCatchUp
+	}
+	for d.tick < due {
 		copy(d.poses.Prev, d.poses.Curr)
 		d.tick++
 		d.simulate()
@@ -165,7 +177,9 @@ func (d *Demo) Step(now int64) {
 	}
 	vp := cam.ViewProj(float32(d.cfg.Width) / float32(d.cfg.Height))
 	d.frustum = ms3.FrustumFromMat4(vp)
-	d.builder.Build(&d.pool, &d.list, len(d.place), (*culler)(d))
+	if err := d.builder.Build(&d.pool, &d.list, len(d.place), (*culler)(d)); err != nil {
+		return err
+	}
 	tc := time.Now()
 	for i := range d.lanes {
 		d.lanes[i].Clear()
@@ -186,6 +200,7 @@ func (d *Demo) Step(now int64) {
 	}
 	d.stats.Triangles -= d.bins.Dropped()
 	d.stats.Dropped += d.bins.Dropped()
+	return nil
 }
 
 // culler culls the scene's slots as a render.Culler, keeping Cull out of the Demo API.

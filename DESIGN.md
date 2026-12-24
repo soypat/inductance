@@ -112,6 +112,22 @@ Rules:
   reason to grow.
 - A sizing tool prints what a configuration costs before anything runs, like pute's `samsize`. Reading
   `main.go` and that output must explain every byte the engine holds.
+- **Every loop has a bound, of one of four kinds.** A loop whose header does not show its bound
+  names it in a comment where the loop starts:
+  - *Counted*: a range over data, or a variable that moves at least one step toward a fixed end. A
+    halving search and a shrinking interval count. Nothing more is needed.
+  - *Proven*: the loop ends because of an argument about its data, such as a sum that drops every
+    step. The comment states the argument and its bound. The loop runs `for range bound` and
+    returns an error when the bound runs out, so a broken proof surfaces as an error instead of a
+    hang. Example: `render.Builder`'s merge split, bounded by the sum of its windows' bit
+    lengths, returns `errSplitBound`.
+  - *Paced from outside*: wall time, the network or input decides how often it runs. It gets a
+    budget; what exceeds it is dropped and counted (section 8). Example: a frame runs at most a
+    few ticks of catch-up after a stall, and the rest are dropped and counted.
+  - *Lifetime*: runs until its owner stops it, such as a worker or a main loop. Its idle waits go
+    through a backoff, never an unbounded spin. Recoil's caller waiting on a task group spins for
+    500 ms at most, then wakes the workers again "to avoid a hang" and goes on waiting
+    (`Recoil: rts/System/Threading/ThreadPool.cpp`).
 
 ## 4. The frame model
 
@@ -652,11 +668,14 @@ visible instance, never grown, overflow counted.
   take microseconds; no bounding-volume hierarchy is needed at that scale.
 - **The game culls; the engine runs culling in parallel.** `render.Builder` hands chunks of slots
   to the game's `render.Culler`, which adds what the cameras see. Each chunk writes its items into
-  its own share of the draw list's buffer, in proportion to its slots, and sorts them there. The
-  chunks then merge in pairs, every pair of a round on its own worker. Sorted items are unique
-  integers, so the list is the same for any number of workers. A list with room for k items per
-  slot never drops anything from a `Culler` that adds at most k per slot. Cost: scratch as large as
-  the list (8 B per item) and 96 B per chunk.
+  its own share of a scratch buffer, in proportion to its slots, and sorts them there. The sorted
+  chunks then merge into the list in one pass, an equal part of the list per worker. A worker finds
+  where its part begins and ends in every chunk by narrowing a window per chunk around the split,
+  then merges those pieces through a heap. That is two fork-joins per build, however many chunks
+  there are. Equal items are the same integer, so the list is the same for any number of workers.
+  A list with room for k items per slot never drops anything from a `Culler` that adds at most k
+  per slot. Cost: scratch as large as the list (8 B per item), 64 B per chunk, 120 B per worker,
+  and 48 B per chunk and worker.
 - **Distant entities become icons**, which is the single largest level-of-detail win for top-down
   games.
 - Visibility for the local player (line of sight) is part of culling: unseen entities are never
@@ -983,8 +1002,8 @@ revisit it. Changing one follows section 1 like any other change and updates its
   sim's first users have settled its API; until then it changes without a second repository's
   commits and version bumps. *Revisit when* movement and grids are built on it.
 - **Where the render packages sit.** `render` holds backend-neutral vocabulary (`Camera`,
-  `Transform`, `DrawList`, `Poses`) and the parallel `Builder`, which allocates its chunk tables in
-  `Configure` and imports `par`. `render/soft` is a runtime package that allocates its scratch
+  `Transform`, `DrawList`, `Poses`) and the parallel `Builder`, which allocates its chunk and worker
+  tables in `Configure` and imports `par`. `render/soft` is a runtime package that allocates its scratch
   in `Configure`, and `render/raster` is a leaf. Section 2 puts the draw list in the root package:
   `render` plays that role for rendering until the engine's root package exists. *Revisit when* the
   root package is created: `render` merges into it or stays its rendering half.
@@ -998,20 +1017,50 @@ revisit it. Changing one follows section 1 like any other change and updates its
   measured 0.17 ms at 10k and no faster at 500; it costs 8 B of scratch per item plus 16 KiB of
   digit counts. *Revisit when* a profile names the sort: at 10k visible instances it is 3 to 5% of a
   60 Hz frame. `Builder` sorts each chunk with `slices.Sort` and merges the chunks.
-- **Draw list building, measured.** The cubes example, median per frame. *Serial* is the code
-  before `Builder`: cull into one list, then `Sort`. `Builder` used 512 slots per chunk.
+- **Draw list building, measured.** The cubes example on an i5-12400F, 512 slots per chunk. Each
+  frame painted on every worker, then the three variants built its list in turn, so all three met
+  the same clock. The table gives the median over 800 frames, as a range over three runs.
+  - *Serial*: cull into one list, then `Sort`.
+  - *Pairwise*: the first `Builder`, which merged the chunks in pairs, with a fork-join per round.
+  - *One pass*: the current `Builder`.
 
-  | Slots | Serial | Builder, 1 worker | 4 workers | 8 workers |
+  | Slots | Workers | Serial | Pairwise | One pass |
   |---|---|---|---|---|
-  | 401 | 15 µs | 13–16 µs | 11–14 µs | 12–17 µs |
-  | 3601 | 0.14 ms | 0.10–0.14 ms | 0.08–0.11 ms | 0.06–0.11 ms |
-  | 10001 | 0.37 ms | 0.27–0.35 ms | 0.16–0.23 ms | 0.13–0.49 ms |
+  | 401 | any | 12–13 µs | 12–13 µs | 12–13 µs |
+  | 3601 | 1 | 128–131 µs | 104–108 µs | 99–107 µs |
+  | 3601 | 4 | 0.39–0.60 ms | 0.21–0.32 ms | 0.20–0.29 ms |
+  | 3601 | 8 | 0.60–0.62 ms | 0.27–0.29 ms | 0.27–0.28 ms |
+  | 10001 | 1 | 0.33–0.34 ms | 0.26–0.27 ms | 0.25–0.26 ms |
+  | 10001 | 4 | 0.41–0.45 ms | 0.17–0.18 ms | 0.15–0.16 ms |
+  | 10001 | 8 | 1.5–1.7 ms | 0.57–0.69 ms | 0.47–0.58 ms |
 
-  The ranges are from several runs on a machine shared with a desktop session. On one worker,
-  sorting chunks and merging them beats one large sort. Workers add little: each merge round is a
-  fork-join, log₂ of the chunks in all, and each waits for every helper to wake. *Revisit when*
-  culling shows in a profile: one parallel multiway merge, split by sampled key values, would need
-  two fork-joins in all.
+  Compare within a row only. The machine runs intel_pstate with energy preference `power`, which
+  leaves an idle core at 800 MHz, and the thread that resumes after a fork-join often lands on one.
+  The same serial code took 0.33 ms in one row and 1.7 ms in another. A pure arithmetic loop ran 5×
+  slower right after an 8-worker frame than on a busy core.
+
+  How one pass compares with pairwise in the same frames:
+  - 10001 slots: 5% faster on one worker, 9–12% on four and 16–18% on eight.
+  - 3601 slots: 1–10% faster. In one run whose cores kept their clock, pairwise won on eight
+    workers (62 µs against 73–85 µs), because fork-joins were cheap and the heap's cost per item
+    showed.
+  - 401 slots, one chunk: 1–2% slower, from a fork-join with nothing to merge.
+
+  Variants that did not win:
+  - A tree of losers merged no faster than the heap. The cubes' items come in long runs from one
+    chunk, which the heap serves with an early exit and a copy of the last chunk's remainder.
+  - Parts of at least four chunks' worth helped at 10001 slots on eight workers and hurt on four.
+
+  Other costs:
+  - Memory: the cubes at 10001 slots on 12 workers need 14.2 KB of tables, against 1.9 KB for
+    pairwise.
+  - Code: on the pico, `Builder` takes 904 B more flash than pairwise.
+
+  *Revisit when* building shows in a profile, on a machine whose cores keep their clock. The
+  wait after a fork-join's last chunk is mostly the caller waking up, not helpers arriving late
+  (see "`par.For` waits for every helper it wakes"). Helpers that spin or yield before they
+  sleep gained nothing (see "`par` helpers sleep as soon as they find no work"). A caller that
+  spins briefly before it sleeps is untried.
 - **Pose interpolation.** Rotations use normalized linear interpolation (nlerp) along the shorter
   arc, which costs the same in WGSL as on the CPU. Slerp's constant angular speed buys nothing over
   one tick of motion. *Revisit when* entities turn by large angles per tick and visibly speed up
@@ -1076,6 +1125,74 @@ revisit it. Changing one follows section 1 like any other change and updates its
   closures on the heap, one allocation per worker per `For`. And `For` re-raises a task's panic
   value as is instead of formatting it: `fmt` added about 51 KB to a pico build. *Revisit when* pute
   takes these changes, or pute's `par` moves into a module the engine already requires.
+- **`par.For` waits for every helper it wakes**, including one that wakes after every chunk was
+  handed out and finds no work. A version that returned once its chunks were done was built and
+  measured, then dropped.
+  - *Design.* Finished chunks were counted, per worker, so workers did not contend on one counter
+    per chunk. Two dispatch records took turns, and a record was reused only after every helper
+    sent it had let go. The tests caught all 8 seeded bugs, one of them only under `-race`.
+  - *Gain.* A fork-join of empty chunks cost 5× less: 1–6 µs → 0.2–1.1 µs on 4 workers, and 19 µs
+    → 3.5 µs on 12. The cubes example gained nothing measurable. `For` waited 4–11 µs per frame
+    after its last chunk before the change and 3–13 µs after: the remaining wait is the caller
+    waking up, which the change does not touch. That is 0.3–0.6% of a 0.8–4.6 ms frame.
+  - *Cost.* About 40 more lines carrying three invariants. On the pico, 0.7–0.9 KB more flash and
+    0.3–0.5 KB more RAM; on a 12-worker desktop, 1.5 KB more.
+  - *Recoil.* `for_mt` (`rts/System/Threading/ThreadPool.h`) counts finished iterations, but
+    `WaitForFinished` still waits until every worker has taken the task group off its queue before
+    the group is reused. That wait is short because one worker spins for 30 µs before it sleeps,
+    and the caller runs queued tasks while it waits (`rts/System/Threading/ThreadPool.cpp`).
+
+  *Revisit when* a frame holds many `For` calls whose work the caller finishes before helpers
+  wake, for example simulation systems over a few hundred entities each.
+- **`par` helpers sleep as soon as they find no work.** A version in which an idle helper asked a
+  backoff whether to spin, yield or sleep was built and measured, then dropped.
+  - *Design.* The backoff had lneto's `BackoffStrategy` shape: `Config.Backoff func(idle uint)
+    Wait` returned `Spin`, `Yield` or `Sleep`; nil slept at once. `For` published its helper
+    seats in an atomic count that helpers claimed by compare-and-swap, and it woke only as many
+    sleepers as there were seats. The tests ran under four backoffs. Mutation checks caught 7 of
+    8 seeded bugs; the eighth, a helper that sleeps without a last look at the seats, was caught
+    in 2 runs of 3.
+  - *Fork-join.* Each worker's chunk was 2000 steps of an LCG. Variants took turns in blocks,
+    one pool at a time, on an i5-12400F at energy preference `power` with a load average of 3–5.
+    One poll costs 0.6 ns. CPU is the process's, from `getrusage`.
+
+    | Idle helpers | `For`, 4 workers | `For`, 12 workers | CPU per `For`, 12 workers | CPU per round with a 500 µs gap, 12 workers |
+    |---|---|---|---|---|
+    | Sleep (kept) | 8.6 µs | 13 µs | 39 µs | 0.59 ms |
+    | Spin 1k polls | 9.0 µs | 11.5 µs | 59 µs | 0.66 ms |
+    | Spin 16k polls | 16 µs | 61 µs | 416 µs | 1.50 ms |
+    | Yield 64 times | 4.2 µs | 6.6 µs | 89 µs | 2.51 ms |
+
+    The last column includes the caller's own 500 µs of work. Spinning on every helper is
+    harmful: Go has no pause instruction, so a spinning helper slows its hyperthread sibling,
+    and every spinner rereads the count the caller writes. Yielding halves a back-to-back
+    fork-join for 2–3× the CPU, and at 500 µs apart it gains nothing for 4×: `Gosched` wakes the
+    runtime's own spinning threads.
+  - *Cubes example.* 401 and 3601 slots on 4, 8 and 12 workers, 5 ms of rest after each frame.
+    No variant was ahead in every row. Medians of 0.8–4.4 ms stayed within 10% of each other,
+    less than the spread between runs, while yielding cost up to 80% more CPU (12 workers, 401
+    slots: 9.6 → 17.8 ms per frame). A frame holds about five `For` calls, so even a free
+    handoff would save under 50 µs.
+  - *Cost.* About 90 more lines. On the pico, with the default backoff, 416–464 B more flash and
+    32–48 B more RAM.
+  - *Recoil.* One worker spins, for 30 µs; the others sleep in timed waits that grow ×1.25 from
+    1 µs up to 30 ms. Its comment says the spin "has to be *short* to avoid biasing thread 1's
+    workload" (`rts/System/Threading/ThreadPool.cpp`).
+
+  *Revisit when* fork-join handoffs show above a few percent of a frame in a profile, for
+  example many `For` calls under 10 µs apart. Start from Recoil's shape: one helper spins
+  briefly, the others sleep. The built version, with its tests, is in `local/_par-backoff`,
+  outside the repository.
+- **A loop whose proven bound runs out returns a package sentinel error**, such as `render`'s
+  `errSplitBound`, made with `errors.New` at package level, so it never allocates. Those are the
+  only proven loops so far. `Builder.Build` clears the list and returns the error; the cubes
+  example logs it and stops. The bound costs one `bits.Len` per shard for each split, and its
+  check is the range loop's own counter. *Revisit when* the root package's error enum exists
+  (section 2): these become one shared constant, such as `ErrBound`.
+- **The cubes example catches up at most 4 ticks per frame** (133 ms at 30 Hz). After a longer
+  stall, such as a hidden browser tab or a debugger pause, the rest are dropped, counted in
+  `Stats.TicksDropped` and printed, and the clock moves on. *Revisit when* a game needs every
+  tick, for lockstep or replays (section 17): it catches up across several frames instead.
 - **Desktop present path: a GL 3.3 core blit.** `presentgl` uploads the image into a texture with
   `TexSubImage2D` and blits it with `BlitFramebuffer`, nearest filtering, flipping y. That is one
   copy of 4 B per pixel per frame, from the CPU to the driver. *Revisit when* the WebGPU surface
