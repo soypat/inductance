@@ -1,11 +1,12 @@
 package render
 
 import (
-	"errors"
 	"math/bits"
 	"slices"
 
 	"github.com/soypat/inductance/par"
+
+	"github.com/soypat/inductance"
 )
 
 // A Culler adds to dst the items of slots lo up to hi: the instances a view sees, each with the
@@ -67,15 +68,10 @@ type head struct {
 	shard int
 }
 
-var (
-	errBuilderConfig = errors.New("render: invalid BuilderConfig")
-	errSplitBound    = errors.New("render: Builder's merge split ran past its proven bound")
-)
-
 // Configure allocates the chunk and worker tables. The scratch buffer set by Reset is kept.
 func (b *Builder) Configure(cfg BuilderConfig) error {
 	if cfg.Slots <= 0 || cfg.Grain <= 0 || cfg.Workers <= 0 {
-		return errBuilderConfig
+		return inductance.ErrConfig
 	}
 	chunks := (cfg.Slots + cfg.Grain - 1) / cfg.Grain
 	*b = Builder{
@@ -160,7 +156,7 @@ func (b *Builder) Build(pool *par.Pool, l *DrawList, n int, c Culler) error {
 		if b.workers[w].failed {
 			b.workers[w].failed = false
 			l.Clear()
-			return errSplitBound
+			return inductance.ErrBound
 		}
 	}
 	l.items = buf[:total]

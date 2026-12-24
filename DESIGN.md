@@ -66,26 +66,34 @@ The engine is split the way kui is (section 15):
 
 | Tier | Holds | Allocates | Depends on |
 |---|---|---|---|
-| Leaf packages (`fix`, `render/raster`) | One number family or algorithm over caller-owned memory, with no engine types | Never | Standard library |
+| Leaf packages (`fix`, `rng`, `render/raster`) | One number family or algorithm over caller-owned memory, with no engine types | Never | Standard library |
 | Root package | Vocabulary only: handles, commands, events, the draw list, HAL and runtime interfaces, the error enum | Never | Standard library, leaf packages, geometry |
-| Heapless implementations (a `*2go`-style package) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
+| Heapless implementations (a `*2go`-style package; `lockstep`, `arena`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
 | Runtime packages | The full engine: sim, view, renderer front end, scheduler | Never after `Configure` | Root, heapless tier |
+| Tools (`lockstep/audit`, `lockstep/locksteptest`) | What reads sim state by its type: layout checks, diffs, log replay, test twins | Freely; they use reflection | Any tier above |
 | `bindings` module (separate `go.mod`) | Adapters to third parties: wgpu-native, browser WebGPU, GLFW, DOM, TinyGo display and input drivers | As the third party does | Root, the third party |
 
 Rules:
 
 - The core module builds with no cgo, under both gc and TinyGo. Only `bindings` touches cgo or
   platform SDKs, the way pute keeps its WebGPU backend in its own module.
-- The core module's only dependencies are our own pure-Go libraries: kui (UI, section 15) and
-  geometry (`github.com/soypat/geometry`, float math), with geometry's one dependency,
-  `chewxy/math32`. Both build and pass their tests under TinyGo; a new dependency must too, and must
-  state its cost (section 1).
+- The core module's only dependencies are our own pure-Go libraries:
+  - kui (UI, section 15);
+  - geometry (`github.com/soypat/geometry`, float math), with its one dependency, `chewxy/math32`;
+  - intrusive (`github.com/soypat/intrusive`, the LAOT arena of section 9), which has none.
+
+  All of them build and pass their tests under TinyGo. A new dependency must too, and must state its
+  cost (section 1). intrusive's cost is in section 24.
 - Each tier is testable alone, from the bottom up (AGENTS.MD tiers). A heapless implementation is
   the reference that fancier ones are fuzzed against.
 - Leaf packages sit below every tier, like lneto's protocol packages: anything may import them and
   they import nothing of the engine. Fixed-point numbers live in `fix`, not in the root package.
-- Errors are a small `uint8` enum of constants that never allocate (`ErrCapacity`, `ErrStaleHandle`,
-  `ErrWouldBlock`, ...), as in kui and lneto.
+- Errors are `inductance.Error`, a small `uint8` enum of constants named by a `stringer` table, so
+  they never allocate, as in kui and lneto: `ErrConfig`, `ErrCapacity`, `ErrBound`, `ErrFormat`,
+  `ErrVersion`, `ErrChecksum`, and more as subsystems need them. Leaf packages keep their own
+  errors, as they import nothing of the engine.
+- Tools run in tests, on servers and offline, never inside a tick or a frame, and only on desktop
+  targets: TinyGo's reflection is partial.
 
 ## 3. Budgets and limits
 
@@ -120,7 +128,7 @@ Rules:
     step. The comment states the argument and its bound. The loop runs `for range bound` and
     returns an error when the bound runs out, so a broken proof surfaces as an error instead of a
     hang. Example: `render.Builder`'s merge split, bounded by the sum of its windows' bit
-    lengths, returns `errSplitBound`.
+    lengths, returns `inductance.ErrBound`.
   - *Paced from outside*: wall time, the network or input decides how often it runs. It gets a
     budget; what exceeds it is dropped and counted (section 8). Example: a frame runs at most a
     few ticks of catch-up after a stall, and the rest are dropped and counted.
@@ -232,15 +240,24 @@ Go hazards that break determinism, all banned in sim code:
 | Float arithmetic | The spec lets the compiler fuse `x*y+z` into an FMA unless written `float32(x*y)+z` (gc fuses on arm64 and others); some `math` functions have per-architecture assembly; TinyGo is another compiler |
 | Float to int conversion of out-of-range values | Implementation dependent: clamp first |
 | Sorting with equal keys and an unstable sort | Use unique keys or a stable sort |
-| Hashing structs with padding | Padding bytes are not guaranteed: assert no padding or hash fields |
+| Hashing structs with padding | Padding bytes are not guaranteed: state is plain (section 8), which `audit.Plain` checks |
 
 Tooling:
 
-- **A checksum every tick** over sim arenas, kept in a ring of the last N ticks. Peers exchange them
-  every few ticks (Recoil: `NETMSG_SYNCRESPONSE`); a mismatch stops the game and dumps state.
-- **A debug sync history**, as Recoil's sync checker keeps a running checksum of every synced
-  assignment (`Recoil: rts/System/Sync/SyncChecker.h`), enabled by build tag.
-- **Golden replays in CI**: recorded matches run headless and compare their final checksum.
+- **A checksum every tick** over sim state (`lockstep.Sum` over its words), kept in a ring of the
+  last N ticks (`lockstep.Ring`). Peers exchange them every few ticks (Recoil:
+  `NETMSG_SYNCRESPONSE`); a mismatch stops the game and dumps state.
+- **A twin instead of a sync history.** `locksteptest.Twin` steps a sim and a fresh twin, loaded
+  from a byte copy of its state, on the same input. It compares the sums every tick, and loads a
+  new twin every few ticks, as a peer that joins late would be. At the first mismatch, `audit.Diff`
+  of the two states names the fields that differ. Recoil's sync checker keeps a running checksum of
+  every synced assignment (`Recoil: rts/System/Sync/SyncChecker.h`) because its state is not plain
+  bytes; ours is, so the diff says what diverged without logging every assignment.
+- **Replays check themselves; there are no golden files.** A log carries the sums recorded at play
+  time (section 17), and replaying it with `audit.Replay` checks every one. Tests generate their
+  games from seeded input rather than storing them, and compare targets with each other rather
+  than with a stored file: the same seeded game must end in the same sum under amd64, 386, wasm
+  and TinyGo.
 
 ## 7. Numbers: fixed point in the sim
 
@@ -338,9 +355,22 @@ Lifetimes. Every buffer belongs to exactly one:
 
 Rules:
 
-- **Arenas are pointer-free.** No pointers, strings, slices, maps, interfaces or funcs inside arena
-  element types. The GC then never scans them (intrusive measured a 200k-node arena marking in 86 µs
-  against 10 ms for the pointer tree), and snapshots are byte copies.
+- **Sim state is plain.** It holds only integers of 8, 16 and 32 bits, in arrays and structs, with
+  no padding anywhere, a size that is a multiple of 4 and an alignment of at least 4. Each banned
+  kind has a reason:
+  - pointers, strings, slices, maps, interfaces and funcs are not values a byte copy carries;
+  - a bool holding a byte other than 0 or 1 is undefined behaviour;
+  - floats break determinism (section 6);
+  - `int`, `uint` and `uintptr` change size with the target;
+  - 64-bit integers align to 8 on 64-bit targets and to 4 on 32-bit ones, so the same struct
+    would lay out differently;
+  - padding bytes are undefined, so two peers would sum them differently.
+
+  `audit.Plain` checks these rules, and each game's tests run it on the state type
+  (`locksteptest.Twin` runs it first). Plain state pays three ways: the GC never scans it
+  (intrusive measured a 200k-node arena marking in 86 µs against 10 ms for the pointer tree); a
+  snapshot is a byte copy; and `lockstep.Words` views it as the words the checksum reads. Targets
+  are little-endian; the `lockstep` package refuses to build on a big-endian one.
 - **Overflow is reported, not grown.** A full buffer makes the operation return false or a sentinel
   and increments a counter the profiler shows (kui's `Scene.Errors`, `DrawList.Need` and sticky `Err`
   are the model). Each such counter has a documented consequence: dropped particle, delayed path,
@@ -358,9 +388,22 @@ Rules:
 
 - **Handles, not pointers.** A handle is a slot index plus a generation; a stale handle resolves to
   the null sink and reads as empty (intrusive's contract). kui's `Handle` (24-bit index, 8-bit
-  generation) and the LAOT's `uint32` generation follow the same idea.
-- **Store indices in data, resolve to handles when walking.** Never store an `LAOTRef` or any pointer
-  in an arena element (intrusive's rule).
+  generation) follows the same idea. Ours is `intrusive.Handle`: two `uint32`s, plain, so it is
+  stored in state, sent in commands and saved, and it names the same thing in every byte copy of
+  the arena.
+- **Store handles in data; resolve them to refs when walking.** Never store an `LAOTRef` or any
+  pointer in an arena element (intrusive's rule). Never store a bare index either: after a delete
+  it names whatever lands in the slot next.
+- **The arena is in the state.** A LAOT's whole state is an `intrusive.Header` and an array of
+  `intrusive.Thing`, declared inside the sim's state. The LAOT is a view of them (`Attach`), kept
+  outside the state and attached again at the start of every tick, which is O(1), so a loaded or
+  copied state needs nothing more. Each loop over its links stops after as many steps as it has
+  slots, and a link past the end resolves to the null sink, so bytes that a bad load corrupted make
+  operations refuse rather than hang or panic; `Check` reports them.
+- **Views live long.** Keep a view where it lasts, in the sim or in a check's closure, made once,
+  and attach it again to each state it reads. A ref points back at its view. gc sees that a ref
+  from a view in a local never outlives the call, but TinyGo moves such a view to the heap: the toy
+  allocated 14 times a tick on TinyGo until its checks kept their views.
 - **No death-dependence graphs.** Recoil objects register "death dependences" on each other (around
   thirty dependence types) so that a dying object can null out every raw pointer to it, and the
   dependency callbacks can recursively create new objects during destruction
@@ -368,7 +411,9 @@ Rules:
   mechanism: whoever holds a handle checks it when using it.
 - **Deferred deletion.** Killing an entity marks it dying; it is freed at the start of the next tick.
   All handles stay readable for the rest of the tick in which it died (`Recoil:
-  rts/Sim/Units/UnitHandler.cpp`, `unitsToBeRemoved`).
+  rts/Sim/Units/UnitHandler.cpp`, `unitsToBeRemoved`). `arena.Graveyard` does it: a list of handles
+  in the state. `Kill` adds a thing unless it or an ancestor is already dying, `Dying` answers for
+  its subtree too, and `Flush` frees them all, with their subtrees, at the start of the tick.
 - **Delayed slot reuse where generations are narrow.** Recoil returns freed unit IDs to a holding list
   that is only recycled when fresh IDs run out (`Recoil: rts/Sim/Misc/SimObjectIDPool.cpp`). With an
   8-bit generation, reuse a slot as late as possible (FIFO), so a generation does not wrap while
@@ -393,6 +438,9 @@ Rules:
   `FreeListMapCompact` is a dense array plus a key-to-position map
   (`Recoil: rts/System/FreeListMap.h`). Keep a back-index in the entity when removal is frequent; a
   linear search is fine when it is rare (Recoil finds a dying unit in `activeUnits` with `std::find`).
+  `arena.List` is the list, in the state: `Remove` returns the handle it moved, whose back-index
+  the system fixes. A sweep removes the handles that no longer resolve as it meets them, so freeing
+  a thing never has to find every list it is in.
 - **No generic ECS library.** Recoil bolted EnTT onto a few hot systems late in its life (movement,
   economy, pathing). We start with plain arrays per system and get the same benefit without a
   framework.
@@ -849,12 +897,46 @@ Lessons the engine copies wherever they apply:
   as-is; their widths are chosen with the wire in mind (section 3).
 - **Transport is abstract**, in lneto's style: the engine does not assume UDP, TCP, WebRTC or a serial
   link.
-- **Replay = header + command stream.** The header holds engine version, content and script hashes,
-  settings and the seed. Recoil's demos are the recorded server message stream.
-- **Save = snapshot of the sim arenas** plus a header. Because arenas are pointer-free, a snapshot is
-  a byte copy; there is no reflection serializer (Recoil needs its `creg` reflection system because
-  its sim is full of pointers). When a runtime without `CapSnapshot` has live coroutines, saving and
-  rejoining fall back to fast-forwarding a replay, as Recoil rejoins a running game.
+- **One log serves replays, saves and late joins** (`lockstep.Log`). Recoil's demos are the
+  recorded server message stream; ours is a stream of records:
+  - a 28-byte header: magic, format, game version, content hash, seed and state size;
+  - then records, each a kind byte, the tick delta and the length as uvarints, and a payload;
+  - an *input* record holds the bytes of one tick's commands, encoded by the game. A tick without
+    one steps with the zero input, so idle ticks cost nothing;
+  - a *keyframe* holds a sum and the state's bytes;
+  - a *sum* record holds a checksum to check a replay against;
+  - a *finding* holds the evidence of a live check (below).
+
+  The command log is the state log: replaying it re-simulates every transition exactly, at the
+  cost of storing only the commands. `lockstep.Reader` never allocates, and returns `ErrFormat` on
+  garbage rather than panicking; it is fuzzed.
+- **Save = a log of one keyframe.** Because state is plain, a snapshot is a byte copy; there is no
+  reflection serializer (Recoil needs its `creg` reflection system because its sim is full of
+  pointers). A late join is a keyframe followed by the inputs since. When a runtime without
+  `CapSnapshot` has live coroutines, saving and rejoining fall back to fast-forwarding a replay, as
+  Recoil rejoins a running game.
+- **Cheating is found in transitions.** In lockstep every peer computes the state from the commands,
+  so a cheat that changes shared state desyncs, and the checksums catch it.
+
+  What remains are cheats in the input:
+  - aim that snaps onto a target;
+  - reactions no human has;
+  - aim that follows targets behind walls. Every peer holds the whole state, so lockstep cannot
+    hide anything from a client, and a wallhack only has to draw it;
+  - tampered commands.
+
+  Checks over a transition, `lockstep.Check(prev, next, input)`, find them. The same function runs
+  in two places:
+  - *Live*, in a `lockstep.Watch` on the server or a peer, for cheap checks that are certain and
+    act at once: flag or kick.
+  - *Offline*, in `audit.Replay` over recorded logs, for statistical and expensive checks whose
+    findings go to human review.
+
+  So a check moves between the two without change; games usually run both. A finding is evidence
+  for a person, not a verdict.
+
+  A log is evidence only when the host that paces the ticks writes it. A client can forge its own
+  log, sums included, by re-simulating it.
 
 ## 18. Profiling and testing
 
@@ -961,7 +1043,8 @@ renderer front end are identical everywhere.
 
 Before a subsystem is merged, its design answers:
 
-1. **Budget**: worst-case time per tick or frame at the design point, and how it was measured.
+1. **Budget**: worst-case time per tick or frame at the design point, and how it was measured;
+   and the kind of bound each loop has (section 3), with the error a proven bound returns.
 2. **Capacity**: what it holds, bytes per element, where `Configure` sets the size, which encoding
    bounds the maximum.
 3. **Memory owner and lifetime** of every buffer (section 8), and what happens on overflow.
@@ -973,6 +1056,7 @@ Before a subsystem is merged, its design answers:
 8. **Events** it emits and consumes, and their subscription gates.
 9. **Debug view**: how its state is drawn or counted in the overlay.
 10. **Tests**: law or fuzz tests against a reference, allocation test, and a replay checksum.
+    Sim state passes `audit.Plain` and `locksteptest.Twin`.
 
 ## 23. Glossary
 
@@ -1004,9 +1088,9 @@ revisit it. Changing one follows section 1 like any other change and updates its
 - **Where the render packages sit.** `render` holds backend-neutral vocabulary (`Camera`,
   `Transform`, `DrawList`, `Poses`) and the parallel `Builder`, which allocates its chunk and worker
   tables in `Configure` and imports `par`. `render/soft` is a runtime package that allocates its scratch
-  in `Configure`, and `render/raster` is a leaf. Section 2 puts the draw list in the root package:
-  `render` plays that role for rendering until the engine's root package exists. *Revisit when* the
-  root package is created: `render` merges into it or stays its rendering half.
+  in `Configure`, and `render/raster` is a leaf. Section 2 puts the draw list in the root package,
+  which so far holds only the error enum: `render` plays that role for rendering. *Revisit when*
+  the root package gains handles and commands: `render` merges into it or stays its rendering half.
 - **Draw list encoding.** An item is a `uint64`: 4 bits of pass, 12 of material and 16 of mesh in
   the high half, a 32-bit slot in the low half. Limits: 16 passes, 4096 materials, 65536 meshes,
   2³² slots. One integer per item makes the sort an integer sort. *Revisit when* a transparent pass
@@ -1183,16 +1267,92 @@ revisit it. Changing one follows section 1 like any other change and updates its
   example many `For` calls under 10 µs apart. Start from Recoil's shape: one helper spins
   briefly, the others sleep. The built version, with its tests, is in `local/_par-backoff`,
   outside the repository.
-- **A loop whose proven bound runs out returns a package sentinel error**, such as `render`'s
-  `errSplitBound`, made with `errors.New` at package level, so it never allocates. Those are the
-  only proven loops so far. `Builder.Build` clears the list and returns the error; the cubes
-  example logs it and stops. The bound costs one `bits.Len` per shard for each split, and its
-  check is the range loop's own counter. *Revisit when* the root package's error enum exists
-  (section 2): these become one shared constant, such as `ErrBound`.
+- **A loop whose proven bound runs out returns `inductance.ErrBound`**, the one constant for every
+  package. `render`'s split was the first proven loop; its sentinel moved to the enum, as did
+  `render` and `render/soft`'s configuration errors, now `ErrConfig`. `Builder.Build` clears the
+  list and returns the error; the cubes example logs it and stops. The bound costs one `bits.Len`
+  per shard for each split, and its check is the range loop's own counter. *Revisit when* a caller
+  must tell which loop ran out: tools wrap the constant with the context, as `audit.Replay` wraps
+  its errors with the tick.
 - **The cubes example catches up at most 4 ticks per frame** (133 ms at 30 Hz). After a longer
   stall, such as a hidden browser tab or a debugger pause, the rest are dropped, counted in
   `Stats.TicksDropped` and printed, and the clock moves on. *Revisit when* a game needs every
   tick, for lockstep or replays (section 17): it catches up across several frames instead.
+- **The state sum is a multiply-xorshift over words**: from FNV's offset basis, each word does
+  `h = (h ^ w) * 0x9e3779b1; h ^= h >> 15`. Each step is a bijection of `h`, so one changed word
+  always changes the sum. The shift carries high bits down; plain FNV-1a over words does not, and
+  there a flip of bit 31 in two words cancels out (a test row). It uses only 32-bit multiplies.
+  - Measured on the i5-12400F: 2.6 GB/s, so 0.4 µs per KB, and 6.2 to 6.9 µs for zombies' 16 KB
+    world.
+  - Estimated on an RP2040: about 10 cycles a word, so 330 µs for 16 KB at 125 MHz. It is not
+    measured, as there is no hardware to time it on.
+
+  *Revisit when* a state passes a few MB, or summing every tick shows in a profile: sum sections
+  on workers, or sum every few ticks.
+- **64-bit fields are banned from state** (section 8), because their alignment, and so the
+  struct's layout, differs between 32- and 64-bit targets. A 64-bit value is two words, low first,
+  as `rng.PCG32` is a `[2]uint32`. *Revisit when* games need them often: `audit.Plain` could
+  accept them at offsets that are multiples of 8, in structs whose size is too.
+- **The lockstep kit, measured.**
+  - `Watch.Observe` copies the state into its previous one after the checks run. That copy takes
+    140 to 230 ns for 16 KB on the i5-12400F.
+  - On a pico, `Log`, `Watch`, `Ring` and `Sum` add 2.2–2.3 KB of flash to a scene stepping the
+    toy sim. Their RAM is the buffers the caller sizes, 6.0 KB in that scene:
+    - a 4 KB log, drained as it fills;
+    - a 64-entry ring, 512 B;
+    - 32 findings, 512 B;
+    - one copy of the toy's 840-byte state (204 B before its targets moved into an arena).
+  - A log, a finding buffer or a ring that is full drops the record and counts it (section 8).
+
+  *Revisit when* a state is large enough that the copy shows: checks would then read the
+  previous values they need from the sim's own fields, and `Watch` would keep no copy.
+- **The log is not compressed.** An hour of the toy at 30 Hz is 1.23 MB:
+  - 8 bytes of input a tick, plus 3 bytes of framing, is 1.19 MB;
+  - a sum a second, 7 B, is 25 KB;
+  - a keyframe a minute, 213 B, is 13 KB.
+
+  Findings add 15 B each: an aimbot and a wallhack flagged 15.5k times make it 1.46 MB.
+  *Revisit when* logs show in storage or bandwidth: code each input against the previous tick's.
+- **intrusive is used through `go.work`.** Its edits (`Attach`, `Handle`, `Full`, bounded loops)
+  are in `./local/intrusive`, not yet pushed. `go.mod` requires the published version (614739d),
+  which lacks them, so `GOWORK=off` builds of `arena` and the toy fail. *Revisit when* the edits
+  are pushed: bump `go.mod` before the engine's commit, as a fresh clone has no `go.work`.
+- **Handles are 8 bytes**: a 32-bit index and a 32-bit generation. The LAOT's LIFO freelist is then
+  safe (section 9), and an arena can hold 2³² things. kui packs 24 and 8 bits into 4 bytes.
+  *Revisit when* commands carry many handles on the wire (section 17): a packed handle needs FIFO
+  reuse.
+- **A thing costs 24 bytes plus its value**: five links and a generation as words, and the kind.
+  Kinds are 32-bit, so a `Thing` holds no padding (section 8). The toy's 12 targets of 20 B take
+  572 B with the null sink. *Revisit when* arena memory matters on an MCU: 16-bit links would halve
+  the overhead and cap an arena at 65535 things.
+- **intrusive's safety, measured.** Measured against its HEAD on the i5-12400F, the minimum of 9
+  runs on one pinned core:
+
+  | | Before | After |
+  |---|---|---|
+  | `New` and `Delete` of one thing | 8.8 ns | 11.0 ns |
+  | `All` sweep | 3.5 ns per thing | 3.6–3.8 ns |
+  | Tree walk | 11.3 ns per thing | 11.9 ns |
+  | Build and delete a 1k tree | 32.8 ns per thing | 36.2 ns |
+
+  The cost comes from three places: the header behind a pointer, the range check that sends a bad
+  link to the sink, and the bounded loops. Deleting a subtree no longer recurses. It walks down
+  first children and back up, freeing in the order the recursion did. The recursive version
+  overflowed TinyGo's stack on a 50k-deep tree.
+
+  On a pico, intrusive, `arena` and the toy's move to them add 2.9 KB of flash to the toy scene.
+  *Revisit when* a profile names arena walks: a walk that resolves each node once, as intrusive's
+  `AllChildren` TODO says.
+- **The graveyard searches itself.** `Kill` and `Dying` scan the dying list, walking up the
+  ancestors: O(k²·d) for k kills in a tick at depth d.
+  - Measured: 37.6 ns per thing to make, kill and flush 32 things in a tick.
+  - A list's `Add` and `Remove` take 3.6 ns.
+
+  *Revisit when* ticks kill hundreds: a dying bit in the entity, as Recoil's units carry `isDead`.
+- **A tick without an input record steps with the zero input.** For a game whose zero input means
+  "do nothing", idle ticks cost no log bytes. In the toy, the zero input aims at angle 0; the replay
+  still matches, because it steps the same zero input. *Revisit when* a game's zero input is not
+  idle and its logs show it: that game logs every tick.
 - **Desktop present path: a GL 3.3 core blit.** `presentgl` uploads the image into a texture with
   `TexSubImage2D` and blits it with `BlitFramebuffer`, nearest filtering, flipping y. That is one
   copy of 4 B per pixel per frame, from the CPU to the driver. *Revisit when* the WebGPU surface

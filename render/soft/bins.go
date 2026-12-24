@@ -5,6 +5,8 @@ import (
 
 	"github.com/soypat/inductance/par"
 	"github.com/soypat/inductance/render/raster"
+
+	"github.com/soypat/inductance"
 )
 
 // BinsConfig sizes a [Bins].
@@ -62,7 +64,7 @@ func (b *Bins) Configure(cfg BinsConfig) error {
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Tile <= 0 || cfg.Workers <= 0 ||
 		cfg.Lanes <= 0 || cfg.Lanes > MaxLanes ||
 		cfg.Width > raster.MaxCoord/raster.SubPixel || cfg.Height > raster.MaxCoord/raster.SubPixel {
-		return errConfig
+		return inductance.ErrConfig
 	}
 	cols := (cfg.Width + cfg.Tile - 1) / cfg.Tile
 	rows := (cfg.Height + cfg.Tile - 1) / cfg.Tile

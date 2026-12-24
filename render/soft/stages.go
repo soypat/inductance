@@ -4,6 +4,8 @@ import (
 	"github.com/soypat/geometry/ms3"
 	"github.com/soypat/inductance/par"
 	"github.com/soypat/inductance/render"
+
+	"github.com/soypat/inductance"
 )
 
 // StagesConfig sizes a [Stages].
@@ -36,7 +38,7 @@ type Stages struct {
 // Configure sizes a Stage per worker and the lane table.
 func (s *Stages) Configure(cfg StagesConfig) error {
 	if cfg.Workers <= 0 || cfg.Lanes <= 0 {
-		return errConfig
+		return inductance.ErrConfig
 	}
 	if len(s.stages) != cfg.Workers {
 		s.stages = make([]Stage, cfg.Workers)

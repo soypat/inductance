@@ -15,12 +15,13 @@
 package soft
 
 import (
-	"errors"
 	"image/color"
 
 	"github.com/soypat/geometry/ms3"
 	"github.com/soypat/inductance/render"
 	"github.com/soypat/inductance/render/raster"
+
+	"github.com/soypat/inductance"
 )
 
 // Mesh is triangle geometry for the software backend. The caller, usually the asset store, owns
@@ -107,19 +108,17 @@ const (
 
 const numPlanes = 6 // Clip planes, in the order of their outcode bits from clipNear.
 
-var errConfig = errors.New("soft: invalid Config")
-
 // Configure sizes the stage for a screen and its meshes. It allocates the vertex scratch,
 // reusing the previous one when large enough.
 func (s *Stage) Configure(cfg Config) error {
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.MaxVertices <= 0 || cfg.MaxVertices > 1<<16 {
-		return errConfig
+		return inductance.ErrConfig
 	}
 	// Projected coordinates must stay within the rasterizer's: (1+guard)·SubPixel·size/2 <=
 	// MaxCoord, with one guard unit of margin for float rounding at the clip planes.
 	guard := 2*raster.MaxCoord/(raster.SubPixel*max(cfg.Width, cfg.Height)) - 2
 	if guard < 1 {
-		return errConfig
+		return inductance.ErrConfig
 	}
 	n := cfg.MaxVertices
 	if cap(s.clip) < n {
