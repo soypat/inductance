@@ -5,8 +5,10 @@
 // steers a tcp.Handler in lneto. A [List] keeps a frame's triangles and fills them into each
 // band of the screen: the microcontroller default. A *raster.Rasterizer fills triangles as they
 // come, so drawing every mesh again for each band (replay) needs no triangle memory. Other
-// strategies, such as binning triangles into tiles painted in parallel on a desktop, are further
-// Sinks and need no change to the Stage.
+// strategies are further Sinks and need no change to the Stage.
+//
+// On a desktop, [Stages] runs a Stage per worker, each lane of the draw list into its own List,
+// and [Bins] paints the lists in tiles on the same workers.
 //
 // Conventions are those of package render: right-handed Z-up world, WebGPU clip space. Front
 // faces are counterclockwise seen from outside the mesh.
@@ -206,9 +208,14 @@ func (s *Stage) Draw(m *Mesh, t render.Transform, dst Sink) {
 // once per run. The software backend has no materials, since meshes carry their colours: it
 // ignores Key.Material and draws passes in list order. A mesh or slot out of range panics.
 func (s *Stage) Submit(l *render.DrawList, meshes []Mesh, poses render.Poses, dst Sink) {
+	s.submit(l, 0, l.Len(), meshes, poses, dst)
+}
+
+// submit is Submit for items lo up to hi of l.
+func (s *Stage) submit(l *render.DrawList, lo, hi int, meshes []Mesh, poses render.Poses, dst Sink) {
 	items := l.Items()
-	for i := 0; i < len(items); {
-		end := l.Run(i)
+	for i := lo; i < hi; {
+		end := min(l.Run(i), hi)
 		m := &meshes[items[i].Key().Mesh()]
 		for _, it := range items[i:end] {
 			s.Draw(m, poses.Pose(it.Slot()), dst)

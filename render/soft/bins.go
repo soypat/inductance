@@ -12,29 +12,39 @@ type BinsConfig struct {
 	Width, Height int // Screen size in pixels.
 	Tile          int // Side of the square tiles in pixels; tiles at the right and bottom edges may be smaller.
 	Workers       int // Most workers of the par.Pool given to Paint, which sizes per-worker scratch.
+	Lanes         int // Most lists given to Paint, at most MaxLanes.
 }
 
-// Bins is the tiled [Sink]: it keeps a frame's triangles, 56 bytes each, and bins them into
-// square tiles of the screen, which Paint fills in parallel. Each tile is painted by one worker
-// with its own depth buffer, so workers share nothing but the triangles they read, and every
-// tile draws its triangles in Fill order: the pixels are those of a [List] painted at once.
+// MaxLanes bounds BinsConfig.Lanes. A lane's list holds fewer than 2²⁴ triangles.
+const MaxLanes = 256
+
+const laneBits = 24 // A ref is a triangle's lane above laneBits and its index in the lane below.
+
+// Bins paints lanes of [List]s, as [Stages] fills them, in square tiles of the screen on a
+// worker pool. It bins the triangles into the tiles their bounding boxes touch, then paints each
+// tile on one worker with its own depth buffer, so workers share nothing but the triangles they
+// read. Every tile draws lane 0's triangles in order, then lane 1's, and so on: the pixels are
+// those of the lists painted one after the other at once.
 //
-// A triangle takes 4 bytes of the refs buffer for every tile its bounding box touches. When the
-// triangles or the refs would not fit, the whole triangle is dropped and counted: no tile ever
-// shows part of a triangle that others lack. The caller owns both buffers.
+// A triangle takes 4 bytes of the refs buffer, which the caller owns, for every tile it touches.
+// When the refs would not hold them all, the triangles are painted in order while they fit and
+// the rest are dropped whole and counted: no tile ever shows part of a triangle that others
+// lack.
 type Bins struct {
-	tris    []raster.Triangle
-	refs    []uint32 // Triangle indices, tile by tile, during Paint.
-	pairs   int      // Refs the stored triangles take.
+	refs    []uint32 // Triangle refs, tile by tile, during Paint.
 	dropped int
 
 	w, h, tile, cols, rows int
-	count                  []uint32 // Per tile: stored triangles touching it.
+	count                  []uint32 // Per lane and tile: kept triangles of the lane touching the tile.
+	next                   []uint32 // Per lane and tile: the lane's next ref in the tile while binning.
 	start                  []uint32 // Per tile and one more: where its refs begin.
-	next                   []uint32 // Per tile: its next free ref while binning.
+	keep                   []int    // Per lane: how many of its triangles are painted.
+	pairs                  []int    // Per lane: refs its triangles take.
 	workers                []binWorker
 
-	dst    *raster.Image // During Paint.
+	// During Paint.
+	lists  []List
+	dst    *raster.Image
 	bg     color.NRGBA
 	serial par.Pool // Paints when Paint is given no pool.
 }
@@ -46,21 +56,25 @@ type binWorker struct {
 	depth []uint16
 }
 
-// Configure sizes the bins for a screen, allocating the per-tile tables, 12 bytes per tile, and
-// a tile of depth per worker, 2 bytes per pixel. The triangle buffers set by Reset are kept.
+// Configure sizes the bins for a screen, allocating 8 bytes per tile and lane, 4 per tile, and a
+// tile of depth per worker, 2 bytes per pixel. The refs buffer set by Reset is kept.
 func (b *Bins) Configure(cfg BinsConfig) error {
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Tile <= 0 || cfg.Workers <= 0 ||
+		cfg.Lanes <= 0 || cfg.Lanes > MaxLanes ||
 		cfg.Width > raster.MaxCoord/raster.SubPixel || cfg.Height > raster.MaxCoord/raster.SubPixel {
 		return errConfig
 	}
 	cols := (cfg.Width + cfg.Tile - 1) / cfg.Tile
 	rows := (cfg.Height + cfg.Tile - 1) / cfg.Tile
+	tiles := cols * rows
 	*b = Bins{
-		tris: b.tris, refs: b.refs,
-		w: cfg.Width, h: cfg.Height, tile: cfg.Tile, cols: cols, rows: rows,
-		count:   make([]uint32, cols*rows),
-		start:   make([]uint32, cols*rows+1),
-		next:    make([]uint32, cols*rows),
+		refs: b.refs,
+		w:    cfg.Width, h: cfg.Height, tile: cfg.Tile, cols: cols, rows: rows,
+		count:   make([]uint32, cfg.Lanes*tiles),
+		next:    make([]uint32, cfg.Lanes*tiles),
+		start:   make([]uint32, tiles+1),
+		keep:    make([]int, cfg.Lanes),
+		pairs:   make([]int, cfg.Lanes),
 		workers: make([]binWorker, cfg.Workers),
 	}
 	side := min(cfg.Tile, cfg.Width) * min(cfg.Tile, cfg.Height)
@@ -70,43 +84,11 @@ func (b *Bins) Configure(cfg BinsConfig) error {
 	return nil
 }
 
-// Reset makes the bins keep up to cap(tris) triangles and cap(refs) triangle-tile pairs in the
-// given buffers, and clears them. A nil buffer keeps the current one.
-func (b *Bins) Reset(tris []raster.Triangle, refs []uint32) {
-	if tris != nil {
-		b.tris = tris[:0:cap(tris)]
-	}
+// Reset makes the bins hold up to cap(refs) triangle-tile pairs in refs. A nil refs keeps the
+// current buffer.
+func (b *Bins) Reset(refs []uint32) {
 	if refs != nil {
 		b.refs = refs[:0:cap(refs)]
-	}
-	b.Clear()
-}
-
-// Clear empties the bins for a new frame.
-func (b *Bins) Clear() {
-	b.tris = b.tris[:0]
-	b.pairs, b.dropped = 0, 0
-	clear(b.count)
-}
-
-// Fill implements [Sink]: it keeps a copy of t and counts it in every tile it may cover, or
-// drops it whole when it does not fit. Triangles wholly off the screen are discarded.
-func (b *Bins) Fill(t *raster.Triangle) {
-	c0, r0, c1, r1, ok := b.tiles(t)
-	if !ok {
-		return
-	}
-	n := (c1 - c0 + 1) * (r1 - r0 + 1)
-	if len(b.tris) == cap(b.tris) || b.pairs+n > cap(b.refs) {
-		b.dropped++
-		return
-	}
-	b.tris = append(b.tris, *t)
-	b.pairs += n
-	for r := r0; r <= r1; r++ {
-		for c := c0; c <= c1; c++ {
-			b.count[r*b.cols+c]++
-		}
 	}
 }
 
@@ -126,10 +108,11 @@ func (b *Bins) tiles(t *raster.Triangle) (c0, r0, c1, r1 int, ok bool) {
 	return c0, r0, c1, r1, true
 }
 
-// Paint fills the kept triangles into dst, a Width by Height image, over background bg: it
-// lists each tile's triangles, then paints the tiles on pool's workers, at most
-// BinsConfig.Workers of them. A nil pool paints on the calling goroutine.
-func (b *Bins) Paint(pool *par.Pool, dst *raster.Image, bg color.NRGBA) {
+// Paint fills the triangles of lists into dst, a Width by Height image, over background bg, on
+// pool's workers, at most BinsConfig.Workers of them; a nil pool paints on the calling goroutine.
+// Lane counting, the lanes' binning and the tiles each run in parallel. The lists are only read:
+// painting again repeats the frame.
+func (b *Bins) Paint(pool *par.Pool, lists []List, dst *raster.Image, bg color.NRGBA) {
 	if dst.W != b.w || dst.H != b.h {
 		panic("soft: Bins.Paint image size differs from BinsConfig")
 	}
@@ -139,29 +122,130 @@ func (b *Bins) Paint(pool *par.Pool, dst *raster.Image, bg color.NRGBA) {
 	if pool.NumWorkers() > len(b.workers) {
 		panic("soft: pool has more workers than BinsConfig.Workers")
 	}
-	// Counting sort of the triangle-tile pairs: tile starts, then the triangles in Fill order.
-	b.start[0] = 0
-	for i, n := range b.count {
-		b.start[i+1] = b.start[i] + n
+	if len(lists) > len(b.keep) {
+		panic("soft: more lists than BinsConfig.Lanes")
 	}
-	b.refs = b.refs[:b.pairs]
-	copy(b.next, b.start)
-	for i := range b.tris {
-		c0, r0, c1, r1, _ := b.tiles(&b.tris[i])
-		for r := r0; r <= r1; r++ {
-			for c := c0; c <= c1; c++ {
-				k := &b.next[r*b.cols+c]
-				b.refs[*k] = uint32(i)
-				*k++
+	for i := range lists {
+		if lists[i].Len() >= 1<<laneBits {
+			panic("soft: list holds 2²⁴ triangles or more")
+		}
+	}
+	b.lists, b.dst, b.bg = lists, dst, bg
+	pool.For((*binCounter)(b), len(lists), 1)
+	b.fit()
+	// Tile starts, with each lane's place inside each tile, so lanes bin in parallel.
+	tiles := b.cols * b.rows
+	var n uint32
+	for t := range tiles {
+		b.start[t] = n
+		for l := range lists {
+			b.next[l*tiles+t] = n
+			n += b.count[l*tiles+t]
+		}
+	}
+	b.start[tiles] = n
+	b.refs = b.refs[:n]
+	pool.For((*binScatter)(b), len(lists), 1)
+	pool.For((*binPainter)(b), tiles, 1)
+	b.lists, b.dst = nil, nil
+}
+
+// fit keeps the triangles, in lane order, while their refs fit, and drops the rest.
+func (b *Bins) fit() {
+	tiles := b.cols * b.rows
+	b.dropped = 0
+	used := 0
+	for l := range b.lists {
+		if used+b.pairs[l] <= cap(b.refs) {
+			used += b.pairs[l]
+			continue
+		}
+		// Lane l overflows: keep its first triangles that fit and recount them.
+		row := b.count[l*tiles : (l+1)*tiles]
+		clear(row)
+		tris := b.lists[l].tris
+		k := 0
+		for ; k < len(tris); k++ {
+			c0, r0, c1, r1, ok := b.tiles(&tris[k])
+			if !ok {
+				continue
+			}
+			n := (c1 - c0 + 1) * (r1 - r0 + 1)
+			if used+n > cap(b.refs) {
+				break
+			}
+			used += n
+			countTiles(row, b.cols, c0, r0, c1, r1)
+		}
+		b.dropped += len(tris) - k
+		b.keep[l] = k
+		for l2 := l + 1; l2 < len(b.lists); l2++ {
+			clear(b.count[l2*tiles : (l2+1)*tiles])
+			b.dropped += b.keep[l2]
+			b.keep[l2] = 0
+		}
+		return
+	}
+}
+
+// countTiles adds one to the tiles of row, cols wide, from column c0 to c1 and row r0 to r1.
+func countTiles(row []uint32, cols, c0, r0, c1, r1 int) {
+	for r := r0; r <= r1; r++ {
+		for c := c0; c <= c1; c++ {
+			row[r*cols+c]++
+		}
+	}
+}
+
+// binCounter counts each lane's triangles per tile as a par.Task.
+type binCounter Bins
+
+func (p *binCounter) Run(_, lo, hi int) {
+	b := (*Bins)(p)
+	tiles := b.cols * b.rows
+	for l := lo; l < hi; l++ {
+		row := b.count[l*tiles : (l+1)*tiles]
+		clear(row)
+		tris := b.lists[l].tris
+		pairs := 0
+		for i := range tris {
+			c0, r0, c1, r1, ok := b.tiles(&tris[i])
+			if !ok {
+				continue
+			}
+			pairs += (c1 - c0 + 1) * (r1 - r0 + 1)
+			countTiles(row, b.cols, c0, r0, c1, r1)
+		}
+		b.pairs[l], b.keep[l] = pairs, len(tris)
+	}
+}
+
+// binScatter writes each lane's kept triangles into the refs of their tiles as a par.Task.
+type binScatter Bins
+
+func (p *binScatter) Run(_, lo, hi int) {
+	b := (*Bins)(p)
+	tiles := b.cols * b.rows
+	for l := lo; l < hi; l++ {
+		next := b.next[l*tiles : (l+1)*tiles]
+		tris := b.lists[l].tris[:b.keep[l]]
+		for i := range tris {
+			c0, r0, c1, r1, ok := b.tiles(&tris[i])
+			if !ok {
+				continue
+			}
+			for r := r0; r <= r1; r++ {
+				for c := c0; c <= c1; c++ {
+					k := &next[r*b.cols+c]
+					b.refs[*k] = uint32(l)<<laneBits | uint32(i)
+					*k++
+				}
 			}
 		}
 	}
-	b.dst, b.bg = dst, bg
-	pool.For((*binPainter)(b), b.cols*b.rows, 1)
-	b.dst = nil
 }
 
-// binPainter paints tiles as a par.Task, keeping Run out of the Bins API.
+// binPainter paints tiles as a par.Task.
 type binPainter Bins
 
 func (p *binPainter) Run(w, lo, hi int) {
@@ -173,14 +257,11 @@ func (p *binPainter) Run(w, lo, hi int) {
 		wk.tile = b.dst.Sub(x, y, tw, th)
 		wk.tile.Fill(b.bg)
 		wk.r.Reset(&wk.tile, x, y, wk.depth)
-		for _, i := range b.refs[b.start[t]:b.start[t+1]] {
-			wk.r.Fill(&b.tris[i])
+		for _, ref := range b.refs[b.start[t]:b.start[t+1]] {
+			wk.r.Fill(&b.lists[ref>>laneBits].tris[ref&(1<<laneBits-1)])
 		}
 	}
 }
 
-// Len returns how many triangles the bins hold.
-func (b *Bins) Len() int { return len(b.tris) }
-
-// Dropped returns how many triangles did not fit since the last Clear.
+// Dropped returns how many triangles the last Paint dropped because the refs were full.
 func (b *Bins) Dropped() int { return b.dropped }

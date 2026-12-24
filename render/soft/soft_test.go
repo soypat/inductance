@@ -593,11 +593,21 @@ func TestAllocs(t *testing.T) {
 	dst := newCanvas(w, 16)
 	depth := make([]uint16, w*16)
 	var r raster.Rasterizer
-	var bins Bins
-	if err := bins.Configure(BinsConfig{Width: w, Height: h, Tile: 16, Workers: 4}); err != nil {
+	var ss Stages
+	if err := ss.Configure(StagesConfig{Config: Config{Width: w, Height: h, MaxVertices: 256}, Workers: 4, Lanes: 3}); err != nil {
 		t.Fatal(err)
 	}
-	bins.Reset(make([]raster.Triangle, 1024), make([]uint32, 8192))
+	lanes := make([]List, 3)
+	sinks := make([]Sink, 3)
+	for i := range lanes {
+		lanes[i].Reset(make([]raster.Triangle, 1024))
+		sinks[i] = &lanes[i]
+	}
+	var bins Bins
+	if err := bins.Configure(BinsConfig{Width: w, Height: h, Tile: 16, Workers: 4, Lanes: 3}); err != nil {
+		t.Fatal(err)
+	}
+	bins.Reset(make([]uint32, 8192))
 	var pool par.Pool
 	if err := pool.Configure(par.Config{Workers: 4}); err != nil {
 		t.Fatal(err)
@@ -617,9 +627,12 @@ func TestAllocs(t *testing.T) {
 		r.Reset(dst, 0, 16, depth)
 		l.Paint(&r)
 		st.Draw(cube, at(ms3.Vec{X: 1}), &r) // Replay into the band.
-		bins.Clear()
-		st.Submit(&dl, meshes, &pt, &bins)
-		bins.Paint(&pool, &frame, color.NRGBA{A: 255})
+		for i := range lanes {
+			lanes[i].Clear()
+		}
+		ss.Begin(vp)
+		ss.Submit(&pool, &dl, meshes, &pt, sinks)
+		bins.Paint(&pool, lanes, &frame, color.NRGBA{A: 255})
 	})
 	if allocs != 0 {
 		t.Errorf("a frame allocated %v times, want 0", allocs)

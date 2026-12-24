@@ -60,8 +60,8 @@ func printStats(s demo.Stats, over time.Duration) {
 		return
 	}
 	n := time.Duration(s.Frames)
-	fmt.Printf("%.0f fps, vertex %v, paint %v per frame, %d triangles, %d dropped\n",
-		float64(s.Frames)/over.Seconds(), s.Vertex/n, s.Paint/n, s.Triangles/s.Frames, s.Dropped/s.Frames)
+	fmt.Printf("%.0f fps, cull %v, vertex %v, paint %v per frame, %d triangles, %d dropped\n",
+		float64(s.Frames)/over.Seconds(), s.Cull/n, s.Vertex/n, s.Paint/n, s.Triangles/s.Frames, s.Dropped/s.Frames)
 }
 
 func check(err error) {

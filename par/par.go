@@ -1,7 +1,8 @@
 // Package par runs fork-join parallel loops on a fixed set of goroutines. It is pute's par
 // package (codeberg.org/soypat/pute/par), copied because the engine depends on nothing but kui
-// and geometry. One change: workers defer a method rather than a closure to recover panics,
-// because TinyGo puts deferred closures on the heap.
+// and geometry. Two changes keep it cheap under TinyGo: workers defer a method rather than a
+// closure to recover panics, because TinyGo puts deferred closures on the heap, and For
+// re-raises a task's panic value as is rather than formatting it, which linked fmt.
 //
 // A [Pool] spawns its goroutines in [Pool.Configure] and stops them in
 // [Pool.Shutdown]; in between, [Pool.For] hands them work without spawning or
@@ -11,7 +12,6 @@ package par
 
 import (
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 )
@@ -126,7 +126,8 @@ func (p *Pool) Generation() uint32 {
 
 // For runs t over iterations [0, n) in chunks of at most grain iterations, handing
 // chunks to workers as they become free, and returns when all are done. A panic in
-// any chunk is re-raised in the caller after every worker has stopped.
+// any chunk is re-raised in the caller, with the same value, after every worker has
+// stopped.
 func (p *Pool) For(t Task, n, grain int) {
 	if n <= 0 {
 		return
@@ -155,7 +156,9 @@ func (p *Pool) For(t Task, n, grain int) {
 	d.done.Wait()
 	d.t = nil
 	if d.panicked.Load() {
-		panic(fmt.Sprintf("par: panic in parallel task: %v", d.pval))
+		v := d.pval
+		d.pval = nil
+		panic(v) // The task's own value: formatting it would link fmt into every program.
 	}
 }
 

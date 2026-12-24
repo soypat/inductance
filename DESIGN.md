@@ -650,6 +650,13 @@ visible instance, never grown, overflow counted.
   (player, shadow, reflection, refraction), in parallel chunks, and records the result as per-camera
   bits on the object (`Recoil: rts/Rendering/Units/UnitDrawerData.cpp`). Ten thousand sphere tests
   take microseconds; no bounding-volume hierarchy is needed at that scale.
+- **The game culls; the engine runs culling in parallel.** `render.Builder` hands chunks of slots
+  to the game's `render.Culler`, which adds what the cameras see. Each chunk writes its items into
+  its own share of the draw list's buffer, in proportion to its slots, and sorts them there. The
+  chunks then merge in pairs, every pair of a round on its own worker. Sorted items are unique
+  integers, so the list is the same for any number of workers. A list with room for k items per
+  slot never drops anything from a `Culler` that adds at most k per slot. Cost: scratch as large as
+  the list (8 B per item) and 96 B per chunk.
 - **Distant entities become icons**, which is the single largest level-of-detail win for top-down
   games.
 - Visibility for the local player (line of sight) is part of culling: unseen entities are never
@@ -729,12 +736,16 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
   per platform, made without touching the stage. Its scratch is sized per vertex of the largest
   mesh, at `Configure`. `Stage.Submit` consumes a frame's draw list: each item draws
   `meshes[key.Mesh()]` at `poses.Pose(slot)`.
+- **On several workers, the vertex stage runs in lanes.** `soft.Stages` gives each worker its own
+  `Stage` and splits the draw list into lanes: runs of consecutive items of about equal work. Lane
+  i hands its triangles to sink i, so painting the sinks in order paints the list in order, and the
+  pixels never depend on the number of workers (section 12). A single-core program never links it.
 
   | Sink | Memory | Vertex work | For |
   |---|---|---|---|
   | `soft.List`: store per frame | 56 B per triangle (1000 → 56 KiB) in a caller-owned buffer, which can be a static array; overflow is counted and dropped | Once per frame. Each band then rejects every stored triangle outside it by its bounding box, about 20 integer operations | Microcontrollers with RAM to spare: the default |
   | `*raster.Rasterizer`: replay | None per triangle | Repeated for every band: the game calls `Begin` and `Draw` again per band | RAM-starved microcontrollers with an FPU; on soft float the repeated vertex work dominates |
-  | `soft.Bins`: tile bins | As `soft.List`, plus 4 B per (triangle, tile) pair in a caller-owned buffer, 12 B per tile, and a depth tile per worker (2 B per pixel). A triangle whose pairs do not fit is dropped whole and counted | Once per frame. Binning is a counting sort of the pairs, O(pairs) on one thread; then the worker pool paints the tiles without locks, since tiles are disjoint. Each tile draws its triangles in submission order, so the pixels match `soft.List`'s | Desktop and web |
+  | A `soft.List` per lane, painted in tiles by `soft.Bins` | A `soft.List` per lane, plus 4 B per (triangle, tile) pair in a caller-owned buffer, 8 B per tile and lane, 4 B per tile, and a depth tile per worker (2 B per pixel). When the pairs do not fit, triangles are painted in order while they fit and the rest are dropped whole and counted | Once per frame, by `soft.Stages` on every worker. Binning is a counting sort of the pairs, O(pairs), each lane on its own worker; then the tiles are painted on every worker. No locks: lanes and tiles are disjoint. Each tile draws lane 0's triangles, then lane 1's, so the pixels match one `soft.List`'s | Desktop and web |
   | WebGPU backend | GPU buffers (section 14.2) | On the GPU | Desktop and web games |
 
 - **Clipping keeps shared edges watertight.** Triangles are clipped in clip space (Sutherland–
@@ -972,7 +983,8 @@ revisit it. Changing one follows section 1 like any other change and updates its
   sim's first users have settled its API; until then it changes without a second repository's
   commits and version bumps. *Revisit when* movement and grids are built on it.
 - **Where the render packages sit.** `render` holds backend-neutral vocabulary (`Camera`,
-  `Transform`, `DrawList`, `Poses`), `render/soft` is a runtime package that allocates its scratch
+  `Transform`, `DrawList`, `Poses`) and the parallel `Builder`, which allocates its chunk tables in
+  `Configure` and imports `par`. `render/soft` is a runtime package that allocates its scratch
   in `Configure`, and `render/raster` is a leaf. Section 2 puts the draw list in the root package:
   `render` plays that role for rendering until the engine's root package exists. *Revisit when* the
   root package is created: `render` merges into it or stays its rendering half.
@@ -985,7 +997,21 @@ revisit it. Changing one follows section 1 like any other change and updates its
   sorting 10k items over 200 meshes takes 0.5–0.9 ms, and 500 items 6–9 µs. An LSD radix sort
   measured 0.17 ms at 10k and no faster at 500; it costs 8 B of scratch per item plus 16 KiB of
   digit counts. *Revisit when* a profile names the sort: at 10k visible instances it is 3 to 5% of a
-  60 Hz frame.
+  60 Hz frame. `Builder` sorts each chunk with `slices.Sort` and merges the chunks.
+- **Draw list building, measured.** The cubes example, median per frame. *Serial* is the code
+  before `Builder`: cull into one list, then `Sort`. `Builder` used 512 slots per chunk.
+
+  | Slots | Serial | Builder, 1 worker | 4 workers | 8 workers |
+  |---|---|---|---|---|
+  | 401 | 15 µs | 13–16 µs | 11–14 µs | 12–17 µs |
+  | 3601 | 0.14 ms | 0.10–0.14 ms | 0.08–0.11 ms | 0.06–0.11 ms |
+  | 10001 | 0.37 ms | 0.27–0.35 ms | 0.16–0.23 ms | 0.13–0.49 ms |
+
+  The ranges are from several runs on a machine shared with a desktop session. On one worker,
+  sorting chunks and merging them beats one large sort. Workers add little: each merge round is a
+  fork-join, log₂ of the chunks in all, and each waits for every helper to wake. *Revisit when*
+  culling shows in a profile: one parallel multiway merge, split by sampled key values, would need
+  two fork-joins in all.
 - **Pose interpolation.** Rotations use normalized linear interpolation (nlerp) along the shorter
   arc, which costs the same in WGSL as on the CPU. Slerp's constant angular speed buys nothing over
   one tick of motion. *Revisit when* entities turn by large angles per tick and visibly speed up
@@ -1011,24 +1037,45 @@ revisit it. Changing one follows section 1 like any other change and updates its
   heavy per pixel; energy), not capability. Its plan is kept in `local/webgpu-plan.md`. *Revisit
   when* a game needs BAR's scale or per-pixel effects, or software painting crowds the sim out of
   its tick.
-- **Software tile bins, measured.** The cubes example (about 2400 triangles after culling, 64-pixel
-  tiles, i5-12400F with 6 cores and 12 threads), median per frame:
+- **Software rendering on workers, measured.** The cubes example at 960×540, 64-pixel tiles, one
+  lane per worker, on an i5-12400F (6 cores, 12 threads) shared with a desktop session. Median
+  milliseconds per frame, for the vertex stage plus binning and painting. *Before* is one `Stage`
+  binning on one thread; *after* is `Stages` with binning per lane. Runs alternated before and
+  after:
 
-  | Resolution | Vertex stage | Bin and paint, 1 worker | 4 workers | 12 workers |
-  |---|---|---|---|---|
-  | 960×540 | 0.27 ms | 3.3 ms | 1.1 ms | 1.0–1.6 ms |
-  | 1920×1080 | 0.27 ms | 10.9 ms | 2.9 ms | 1.8 ms |
+  | Scene | Workers | Before | After |
+  |---|---|---|---|
+  | 400 cubes, 2.4k triangles | 1 | 0.29 + 3.4 | 0.25 + 3.4 |
+  | | 4 | 0.26–0.39 + 1.15–1.44 | 0.17–0.26 + 1.17–1.48 |
+  | | 12 | 0.25–0.29 + 0.6–0.8 | 0.10–0.12 + 0.65–0.9 |
+  | 3600 cubes, 21k triangles | 1 | 2.1 + 5.8 | 1.9 + 6.0 |
+  | | 4 | 4.9–6.1 + 4.4–5.0 | 1.4–1.8 + 2.3 |
+  | | 8 | 5.2–5.5 + 3.1–3.2 | 1.1–1.4 + 1.8–2.0 |
 
-  The vertex stage and binning run on one thread. *Revisit when* they show in a profile: the vertex
-  stage would then split items across workers, each with its own scratch.
+  At 1920×1080 the small scene is bound by painting: 11 ms on one worker, 3.0 on 4, 1.9 on 12.
+  Before, the single-threaded vertex stage ran slower when a pool existed. The likely cause, not
+  profiled: painters on other cores had read the triangle and ref buffers, so rewriting them
+  missed the cache on every line. Writing a lane per worker spreads that cost. *Revisit when*
+  building and sorting the draw list, still on one thread, shows in a profile.
+- **Lanes split by estimated work, one `List` each.** `Stages` estimates an item's work as its
+  mesh's vertices plus triangles, and cuts the list into equal shares; the example uses one lane
+  per worker. Each lane's `List` has its own caller-sized buffer, so a lane given more than its
+  share overflows alone: the example sizes each lane at twice its share. Pixels depend on the
+  number of lanes only when a list overflows. On microcontrollers, a single-core program never
+  links `Stages` or `par`, so its size is unchanged (the pico scene: 29.4 KB of flash, 40.7 KB of
+  static RAM). A dual-core build (RP2040, TinyGo's `cores` scheduler) with two lanes costs about
+  10 KB more flash, a second `Stage`'s scratch and one goroutine stack; it is built, not yet run on
+  hardware. *Revisit when* lists overflow from imbalance, for example when clipping piles up in
+  one lane: lanes would then take blocks of a shared buffer.
 - **`raster.Image` is RGBA8 only.** kui-use's `soft.Image` would serve, but it is not published.
   *Revisit when* it is, so the world and the UI share one image type.
 - **`par` is a copy of pute's.** The engine depends only on kui and geometry (section 2). It uses
   only the standard library and no engine types, like a leaf, but spawns its goroutines and
-  allocates in `Configure`, like a runtime package. It differs from pute's in one place: workers
-  defer a method instead of a closure to recover panics, since TinyGo puts deferred closures on
-  the heap (one allocation per worker per `For`). *Revisit when* pute takes that change, or pute's
-  `par` moves into a module the engine already requires.
+  allocates in `Configure`, like a runtime package. It differs from pute's in two places, both for
+  TinyGo. Workers defer a method instead of a closure to recover panics: TinyGo puts deferred
+  closures on the heap, one allocation per worker per `For`. And `For` re-raises a task's panic
+  value as is instead of formatting it: `fmt` added about 51 KB to a pico build. *Revisit when* pute
+  takes these changes, or pute's `par` moves into a module the engine already requires.
 - **Desktop present path: a GL 3.3 core blit.** `presentgl` uploads the image into a texture with
   `TexSubImage2D` and blits it with `BlitFramebuffer`, nearest filtering, flipping y. That is one
   copy of 4 B per pixel per frame, from the CPU to the driver. *Revisit when* the WebGPU surface

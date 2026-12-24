@@ -26,8 +26,9 @@ type Config struct {
 // Stats sums the work of the frames since the last TakeStats.
 type Stats struct {
 	Frames, Ticks int
-	Vertex        time.Duration // Culling, sorting and the vertex stage.
-	Paint         time.Duration // Binning and painting the tiles.
+	Cull          time.Duration // Culling and building the draw list, on every worker.
+	Vertex        time.Duration // The vertex stage, on every worker.
+	Paint         time.Duration // Binning and painting the tiles, on every worker.
 	Triangles     int           // Triangles painted, summed over the frames.
 	Dropped       int           // Triangles that did not fit, summed over the frames.
 }
@@ -47,19 +48,23 @@ const (
 
 // Demo is the scene and the software backend drawing it.
 type Demo struct {
-	cfg    Config
-	meshes []soft.Mesh
-	place  []ms3.Vec // Grid position of each slot's cube; slot 0 is the ground.
-	poses  render.PoseTable
-	tick   int64 // Ticks simulated.
-	start  int64 // Time of tick 0.
-	began  bool
-	list   render.DrawList
-	stage  soft.Stage
-	bins   soft.Bins
-	pool   par.Pool
-	img    raster.Image
-	stats  Stats
+	cfg     Config
+	meshes  []soft.Mesh
+	place   []ms3.Vec // Grid position of each slot's cube; slot 0 is the ground.
+	poses   render.PoseTable
+	tick    int64 // Ticks simulated.
+	start   int64 // Time of tick 0.
+	began   bool
+	list    render.DrawList
+	builder render.Builder
+	frustum ms3.Frustum // Of the frame being drawn, for culling.
+	stages  soft.Stages
+	lanes   []soft.List // One per worker: Stages fills them, Bins paints them.
+	sinks   []soft.Sink // The lanes as Stages' sinks.
+	bins    soft.Bins
+	pool    par.Pool
+	img     raster.Image
+	stats   Stats
 }
 
 // Configure builds the scene and allocates everything the frames use.
@@ -84,15 +89,34 @@ func (d *Demo) Configure(cfg Config) error {
 	d.poses = render.PoseTable{Prev: make([]render.Transform, n), Curr: make([]render.Transform, n)}
 	d.simulate()
 	copy(d.poses.Prev, d.poses.Curr)
+	// One item per visible slot: the Builder's shares of a list of n items never overflow.
 	d.list.Reset(make([]render.Item, n))
-	if err := d.stage.Configure(soft.Config{Width: cfg.Width, Height: cfg.Height, MaxVertices: 8}); err != nil {
+	if err := d.builder.Configure(render.BuilderConfig{Slots: n, Grain: 512}); err != nil {
 		return err
 	}
-	if err := d.bins.Configure(soft.BinsConfig{Width: cfg.Width, Height: cfg.Height, Tile: 64, Workers: cfg.Workers}); err != nil {
+	d.builder.Reset(make([]render.Item, n))
+	lanes := cfg.Workers
+	err := d.stages.Configure(soft.StagesConfig{
+		Config:  soft.Config{Width: cfg.Width, Height: cfg.Height, MaxVertices: 8},
+		Workers: cfg.Workers,
+		Lanes:   lanes,
+	})
+	if err != nil {
 		return err
 	}
-	maxTris := 12*n + 64 // Clipping a triangle can make several.
-	d.bins.Reset(make([]raster.Triangle, maxTris), make([]uint32, 16*maxTris))
+	if err := d.bins.Configure(soft.BinsConfig{Width: cfg.Width, Height: cfg.Height, Tile: 64, Workers: cfg.Workers, Lanes: lanes}); err != nil {
+		return err
+	}
+	// Lanes get about equal work, so each holds twice its share of every triangle visible, plus
+	// room for clipping, which can make several triangles of one.
+	maxTris := 12*n + 64
+	d.lanes = make([]soft.List, lanes)
+	d.sinks = make([]soft.Sink, lanes)
+	for i := range d.lanes {
+		d.lanes[i].Reset(make([]raster.Triangle, 2*maxTris/lanes+64))
+		d.sinks[i] = &d.lanes[i]
+	}
+	d.bins.Reset(make([]uint32, 16*maxTris))
 	if err := d.pool.Configure(par.Config{Workers: cfg.Workers}); err != nil {
 		return err
 	}
@@ -140,33 +164,47 @@ func (d *Demo) Step(now int64) {
 		Far:  4 * r,
 	}
 	vp := cam.ViewProj(float32(d.cfg.Width) / float32(d.cfg.Height))
-	frustum := ms3.FrustumFromMat4(vp)
-	d.list.Clear()
-	for slot := range d.place {
+	d.frustum = ms3.FrustumFromMat4(vp)
+	d.builder.Build(&d.pool, &d.list, len(d.place), (*culler)(d))
+	tc := time.Now()
+	for i := range d.lanes {
+		d.lanes[i].Clear()
+	}
+	d.stages.Begin(vp)
+	d.stages.Submit(&d.pool, &d.list, d.meshes, &d.poses, d.sinks)
+	t1 := time.Now()
+	d.bins.Paint(&d.pool, d.lanes, &d.img, color.NRGBA{120, 160, 210, 255})
+	t2 := time.Now()
+
+	d.stats.Frames++
+	d.stats.Cull += tc.Sub(t0)
+	d.stats.Vertex += t1.Sub(tc)
+	d.stats.Paint += t2.Sub(t1)
+	for i := range d.lanes {
+		d.stats.Triangles += d.lanes[i].Len()
+		d.stats.Dropped += d.lanes[i].Dropped()
+	}
+	d.stats.Triangles -= d.bins.Dropped()
+	d.stats.Dropped += d.bins.Dropped()
+}
+
+// culler culls the scene's slots as a render.Culler, keeping Cull out of the Demo API.
+type culler Demo
+
+// Cull adds the slots from lo up to hi whose bounding spheres the frustum sees.
+func (c *culler) Cull(lo, hi int, dst *render.DrawList) {
+	d := (*Demo)(c)
+	for slot := lo; slot < hi; slot++ {
 		id := render.MeshID(meshFlat + slot%2)
 		if slot == 0 {
 			id = meshGround
 		}
 		m := &d.meshes[id]
 		pose := d.poses.Curr[slot]
-		if !frustum.IntersectsSphere(pose.Apply(m.Center), m.Radius*pose.Scale) {
-			continue
+		if d.frustum.IntersectsSphere(pose.Apply(m.Center), m.Radius*pose.Scale) {
+			dst.Add(render.NewKey(0, 0, id), uint32(slot))
 		}
-		d.list.Add(render.NewKey(0, 0, id), uint32(slot))
 	}
-	d.list.Sort()
-	d.bins.Clear()
-	d.stage.Begin(vp)
-	d.stage.Submit(&d.list, d.meshes, &d.poses, &d.bins)
-	t1 := time.Now()
-	d.bins.Paint(&d.pool, &d.img, color.NRGBA{120, 160, 210, 255})
-	t2 := time.Now()
-
-	d.stats.Frames++
-	d.stats.Vertex += t1.Sub(t0)
-	d.stats.Paint += t2.Sub(t1)
-	d.stats.Triangles += d.bins.Len()
-	d.stats.Dropped += d.bins.Dropped()
 }
 
 // simulate sets the current poses for tick d.tick: each cube turns about its own axis and bobs.
