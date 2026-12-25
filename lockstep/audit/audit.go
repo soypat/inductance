@@ -8,6 +8,7 @@
 package audit
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -159,10 +160,17 @@ func (f *leaf) value(b []byte) int64 {
 
 // Replay re-simulates log on m. It loads the first keyframe into m's state, then steps m with
 // each input that follows, decoded by decode; a tick without an input steps with the zero input.
+// decode is called once per input record, in the order of the log, so it may keep state, such as
+// the previous input to decode a delta against.
+//
 // It checks the state against every later keyframe and sum record of the log, and returns
 // ErrChecksum at the first that differs: a log altered after the fact, or a sim that is not
-// deterministic, does not replay. w, if not nil, observes every transition, and each, if not
-// nil, is called with the states before and after it.
+// deterministic, does not replay. A checksum vouches for the state only. An input altered in a
+// way that leaves every later checksummed state as it was goes unnoticed, and finding records are
+// not read: compare them with the findings of w to check them.
+//
+// w, if not nil, observes every transition, and each, if not nil, is called with the states
+// before and after it.
 func Replay[S, C any](log []byte, m lockstep.Machine[S, C], decode func(b []byte, in *C) error, w *lockstep.Watch[S, C], each func(tick uint32, prev, next *S)) error {
 	var r lockstep.Reader
 	h, err := r.Reset(log)
@@ -236,6 +244,11 @@ func Replay[S, C any](log []byte, m lockstep.Machine[S, C], decode func(b []byte
 			}
 			if lockstep.Sum(words) != rec.Sum {
 				return fmt.Errorf("audit: tick %d: %w", rec.Tick, inductance.ErrChecksum)
+			}
+			// The bytes too: a keyframe altered after its checksum would load wrong in a replay
+			// that starts at it.
+			if rec.Kind == lockstep.KindKeyframe && !bytes.Equal(lockstep.Bytes(state), rec.Data) {
+				return fmt.Errorf("audit: keyframe of tick %d: %w", rec.Tick, inductance.ErrChecksum)
 			}
 		}
 	}

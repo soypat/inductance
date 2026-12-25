@@ -63,7 +63,8 @@ func Sum(words []uint32) uint32 {
 // Entry is the checksum of the state after a tick.
 type Entry struct{ Tick, Sum uint32 }
 
-// Ring keeps the checksums of the latest ticks, to compare with those other peers report.
+// Ring keeps the checksums of the latest ticks, to compare with those other peers report. It
+// holds len(buf) consecutive ticks: to keep one tick in n, Put and Get tick/n.
 type Ring struct {
 	e      []Entry
 	newest uint32

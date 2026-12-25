@@ -231,9 +231,9 @@ func TestReplay(t *testing.T) {
 }
 
 // A log altered after the fact does not replay: one fire button flipped changes a shot count,
-// which the next checksum of the log catches.
+// which the next checksum of the log catches, and a later keyframe must hold the replayed state.
 func TestReplayRefusesAlteredLog(t *testing.T) {
-	log, _, _ := play(t, 1, [2]toy.Policy{toy.Honest, toy.Honest}, 300, 0)
+	log, _, _ := play(t, 1, [2]toy.Policy{toy.Honest, toy.Honest}, 1000, 0)
 	for _, tc := range []struct {
 		name  string
 		alter func(log []byte)
@@ -256,12 +256,28 @@ func TestReplayRefusesAlteredLog(t *testing.T) {
 				}
 			}
 		}, inductance.ErrChecksum},
+		{"a later keyframe's state altered", func(log []byte) {
+			var r lockstep.Reader
+			r.Reset(log)
+			for n := 0; ; {
+				rec, ok, _ := r.Next()
+				if !ok {
+					return
+				}
+				if rec.Kind == lockstep.KindKeyframe {
+					if n++; n == 2 {
+						rec.Data[len(rec.Data)-1] ^= 1 // Its checksum stays as logged.
+						return
+					}
+				}
+			}
+		}, inductance.ErrChecksum},
 		{"another state size", func(log []byte) { log[24]++ }, inductance.ErrVersion},
 		{"cut short", nil, nil},
 	} {
 		altered := slices.Clone(log)
 		if tc.alter == nil {
-			altered = altered[:len(altered)/2]
+			altered = altered[:len(altered)-1] // Inside the last record.
 			tc.want = inductance.ErrFormat
 		} else {
 			tc.alter(altered)

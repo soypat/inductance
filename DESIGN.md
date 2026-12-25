@@ -420,6 +420,12 @@ Rules:
   stale handles are still around. A 32-bit generation can use a LIFO freelist.
 - **Hierarchy goes in a LAOT.** Transports and cargo, containers, attachments and model piece trees
   are trees of things; the LAOT gives them constant-time moves and safe deletion of subtrees.
+- **Fixed slots are enough while nothing holds a reference.** An array of entities, with a state
+  that marks a free slot and a generation per slot, is an arena too. It is enough while nothing in
+  the state refers to an entity across ticks and nothing is a tree. The zombies game keeps its 48
+  zombies this way: what to shoot or chase is found again every tick, and an event names a slot,
+  which the view checks against the generation. A LAOT earns its 24 bytes per thing once a stored
+  reference or a hierarchy appears, and from then on those references are handles.
 
 **Defs, kinds and variety.**
 
@@ -1351,8 +1357,19 @@ revisit it. Changing one follows section 1 like any other change and updates its
   *Revisit when* ticks kill hundreds: a dying bit in the entity, as Recoil's units carry `isDead`.
 - **A tick without an input record steps with the zero input.** For a game whose zero input means
   "do nothing", idle ticks cost no log bytes. In the toy, the zero input aims at angle 0; the replay
-  still matches, because it steps the same zero input. *Revisit when* a game's zero input is not
-  idle and its logs show it: that game logs every tick.
+  still matches, because it steps the same zero input. Zombies is a game whose zero input is not
+  idle: a zero command means "disconnected". It logs every tick, and codes each input against the
+  previous tick's, so an unchanged tick costs 5 B. Six players log 11 to 14 MB an hour. *Revisit
+  when* a second game logs every tick: Replay could then repeat the previous input on a tick
+  without a record.
+- **A log vouches for the state, not for every byte of it.** Replay checks each sum and keyframe
+  against the state it replays. An altered input whose effect is gone by the next sum therefore
+  goes unnoticed. In zombies, flipping one bit of a yaw that the next tick overwrites does this,
+  and the tracking check reads yaws as evidence. Finding records are not checked either: a replay
+  recomputes them. A running hash of the log's bytes, written with each sum, would cost 4 B a sum.
+  It would catch accidents and careless edits. It would not catch a deliberate edit, because the
+  editor can recompute the hash. *Revisit when* logs are signed: sign that running hash at each
+  sum, so that a signature covers every byte before it.
 - **Desktop present path: a GL 3.3 core blit.** `presentgl` uploads the image into a texture with
   `TexSubImage2D` and blits it with `BlitFramebuffer`, nearest filtering, flipping y. That is one
   copy of 4 B per pixel per frame, from the CPU to the driver. *Revisit when* the WebGPU surface
