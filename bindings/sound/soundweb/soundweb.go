@@ -110,17 +110,16 @@ func (p *Player) Configure(cfg Config) error {
 	return nil
 }
 
-// Load implements audio.Player. It copies a source that has a view before it returns.
+// Load implements audio.Player. It copies a source that has a view before it returns, which
+// takes the page's thread for that long, and Poll copies the others. It lets go of what it
+// replaces at once, and is never busy.
 func (p *Player) Load(id audio.SoundID, src audio.Source) error {
-	if p.state != audio.StateStopped {
-		return inductance.ErrBusy
-	}
 	if int(id) >= len(p.sounds) {
 		return inductance.ErrConfig
 	}
 	s := &p.sounds[id]
 	if src == nil {
-		*s = sound{}
+		p.empty(id)
 		return nil
 	}
 	f, view, err := audio.CheckSource(src)
@@ -130,6 +129,7 @@ func (p *Player) Load(id audio.SoundID, src audio.Source) error {
 	if f.Rate < 8000 || f.Rate > 96000 { // What every browser must take.
 		return inductance.ErrFormat
 	}
+	p.empty(id)
 	*s = sound{src: src, fmt: f, buffer: js.Global().Get("AudioBuffer").New(map[string]any{
 		"length": int(f.Frames), "numberOfChannels": int(f.Channels), "sampleRate": int(f.Rate),
 	})}
@@ -140,6 +140,26 @@ func (p *Player) Load(id audio.SoundID, src audio.Source) error {
 		}
 	}
 	return nil
+}
+
+// Loading implements audio.Player: it reports whether a source is still being copied.
+func (p *Player) Loading() bool {
+	for i := range p.sounds {
+		if p.sounds[i].src != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// empty empties slot id. The voices that play it fade out: they hold its buffer themselves.
+func (p *Player) empty(id audio.SoundID) {
+	for i := range p.voices {
+		if v := &p.voices[i]; v.active && !v.stopping && v.sound == id {
+			v.stop(p.now(), 0)
+		}
+	}
+	p.sounds[id] = sound{}
 }
 
 // fetch copies the next chunks of s to the browser, at most as many as given, until the source

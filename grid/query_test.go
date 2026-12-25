@@ -448,6 +448,11 @@ func TestNoAllocs(t *testing.T) {
 	q := w.query()
 	p, to := fix.Vec2{X: 3 * cell, Y: 3 * cell}, fix.Vec2{X: 15 * cell, Y: 11 * cell}
 	b := Body{Half: fix.Vec2{X: cell / 3, Y: cell / 3}, Round: cell / 3}
+	var s Search
+	var f Field
+	s.Allocate(20, 20, true)
+	f.Allocate(20, 20)
+	goals := []Cell{{3, 3}, {9, 9}}
 	for _, tc := range []struct {
 		name string
 		f    func()
@@ -464,6 +469,10 @@ func TestNoAllocs(t *testing.T) {
 		{"Slide", func() { q.Slide(p, fix.Vec2{X: cell / 4, Y: -cell / 4}, b) }},
 		{"Sight", func() { q.Sight(p, to, cell/2) }},
 		{"Walk", func() { q.Walk(p, to, b) }},
+		{"Resolve", func() { s.Resolve(q) }},
+		{"SpreadSides", func() { s.SpreadSides(&f, goals) }},
+		{"SpreadOctile", func() { s.SpreadOctile(&f, goals) }},
+		{"Downhill", func() { f.Downhill(15, 11) }},
 	} {
 		if allocs := testing.AllocsPerRun(100, tc.f); allocs != 0 {
 			t.Errorf("%s: %v allocations", tc.name, allocs)

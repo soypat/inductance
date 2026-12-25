@@ -1,7 +1,8 @@
 // Package grid answers the questions a game asks of a tile map: whether a body fits, where it
 // slides along the walls, how far a ray goes before something stops it, whether one point sees
-// another, and whether a body can walk straight between two. It works in fixed point, allocates
-// nothing and holds no state, so every peer of a lockstep game gets the same answers.
+// another, whether a body can walk straight between two, and which way leads around the walls
+// to a goal. It works in fixed point and allocates nothing at run time, and its answers depend
+// only on the bytes it is given, so every peer of a lockstep game gets the same answers.
 //
 // It is built in tiers, each knowing nothing of those above it:
 //
@@ -10,6 +11,9 @@
 //   - Tier 1, [Cells] and [Walker]: one rectangle of cell bytes, and a cursor that steps along a
 //     line cell by cell. Their loops treat what lies outside the rectangle as someone else's.
 //   - Tier 2, [Query]: a fixed world of one rectangle, whose edge is a wall.
+//   - Tier 3, [Field] and [Search]: the walking distance from every cell to the nearest goal,
+//     and the way downhill. The distances are state agents read between refreshes; the search
+//     that fills them, over a plane resolved from a Query, is scratch.
 //
 // A streamed world of chunks is a later tier 2 over the same tiers 0 and 1: each chunk is a
 // Cells, and a query crosses from one to the next between runs of the same loops.

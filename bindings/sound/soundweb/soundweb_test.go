@@ -8,7 +8,6 @@ import (
 	"syscall/js"
 	"testing"
 
-	"github.com/soypat/inductance"
 	"github.com/soypat/inductance/audio"
 )
 
@@ -131,9 +130,6 @@ func TestLifecycle(t *testing.T) {
 	if err := p.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Load(0, nil); err != inductance.ErrBusy {
-		t.Errorf("load while started: %v", err)
-	}
 	bus := audio.Cmd{Op: audio.OpBus, Bus: 1, Params: audio.Params{Gain: 0.25}}
 	p.Submit([]audio.Cmd{cmd(audio.OpPlay, 1, 0, 1, 1), bus})
 	if n := js.Global().Get("fakeStarts").Int(); n != 0 {
@@ -155,12 +151,37 @@ func TestLifecycle(t *testing.T) {
 	}
 }
 
+func TestLoadWhilePlaying(t *testing.T) {
+	p := newPlayer(t, 4)
+	run(t, p)
+	hum := cmd(audio.OpLoop, 1, 0, 1, 1)
+	p.Submit([]audio.Cmd{hum})
+	short := &audio.Clip{Fmt: audio.Format{Rate: 8000, Frames: 80, Channels: 1}, PCM: make([]byte, 160)}
+	if err := p.Load(0, &audio.Clip{}); err == nil || p.find(1) == nil {
+		t.Error("a bad source was taken, or stopped the sound it was to replace")
+	}
+	if err := p.Load(0, short); err != nil {
+		t.Fatal(err)
+	}
+	if st := p.Stats(); p.find(1) != nil || st.Voices != 1 {
+		t.Errorf("the old sound is not fading out: %+v", st)
+	}
+	p.Submit([]audio.Cmd{hum, cmd(audio.OpPlay, 2, 0, 1, 1)})
+	at(0.1)
+	if p.Poll(); !slices.Equal(p.keys(), []audio.Key{1}) || p.Stats().Voices != 1 {
+		t.Errorf("%v left, %+v", p.keys(), p.Stats()) // The new sound is over in 10 ms, but for the loop.
+	}
+}
+
 func TestSourceWithoutView(t *testing.T) {
 	p := newPlayer(t, 2)
 	if p.sounds[0].src != nil || p.sounds[1].src == nil {
 		t.Error("the source with a view was kept, or the other was not")
 	}
 	run(t, p)
+	if !p.Loading() {
+		t.Error("not loading")
+	}
 	c := audio.Cmd{Op: audio.OpLoop, Key: 1, Sound: 1, Params: audio.Params{Gain: 1, Rate: 1}}
 	polls := 0
 	for ; p.find(1) == nil && polls < 100; polls++ {
@@ -172,7 +193,7 @@ func TestSourceWithoutView(t *testing.T) {
 	if polls < 2 || p.find(1) == nil || p.Stats().Starved == 0 {
 		t.Errorf("after %d polls: %+v", polls, p.Stats())
 	}
-	if p.sounds[1].src != nil {
+	if p.sounds[1].src != nil || p.Loading() {
 		t.Error("the source was kept after its last sample")
 	}
 	data := js.Global().Get("fakeBuffer").Get("data").Index(0)

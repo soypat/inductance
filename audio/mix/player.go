@@ -53,8 +53,8 @@ type Player struct {
 // empties the table of sounds, letting go of every source. It returns ErrBusy unless stopped.
 //
 // With a nil out the player is running from Start to Stop and the caller is the output: it calls
-// ReadFrames, and has to have made its last call before it calls Stop, as an [Output] does. Once
-// stopped, Load, Start and Configure touch what ReadFrames uses, without locks.
+// ReadFrames, and has to have made its last call before it calls Stop, as an [Output] does. Stop
+// itself, and once stopped Load, Start and Configure, touch what ReadFrames uses, without locks.
 func (p *Player) Configure(out Output, cfg Config) error {
 	if p.state != audio.StateStopped {
 		return inductance.ErrBusy
@@ -77,12 +77,25 @@ func (p *Player) Configure(out Output, cfg Config) error {
 }
 
 // Load implements audio.Player.
+//
+// Unless stopped, it takes effect at the output's next read, and up to 4 loads may wait for one.
+// Voices playing what is replaced are cut.
 func (p *Player) Load(id audio.SoundID, src audio.Source) error {
-	if p.state != audio.StateStopped {
+	if p.state == audio.StateStopped {
+		return p.mixer.Load(id, src)
+	}
+	s, err := p.mixer.check(id, src)
+	if err != nil {
+		return err
+	}
+	if !p.queue.load(id, s) {
 		return inductance.ErrBusy
 	}
-	return p.mixer.Load(id, src)
+	return nil
 }
+
+// Loading implements audio.Player.
+func (p *Player) Loading() bool { return p.queue.loading() }
 
 // Start implements audio.Player.
 func (p *Player) Start() error {
@@ -94,7 +107,6 @@ func (p *Player) Start() error {
 	}
 	p.mixer.Reset()
 	p.publish()
-	p.queue.head.Store(p.queue.tail.Load())
 	if p.out != nil {
 		if err := p.out.Start(p.mixer.cfg.Rate, p); err != nil {
 			return err
@@ -150,6 +162,7 @@ func (p *Player) Stop() error {
 	if p.out != nil {
 		err = p.out.Stop()
 	}
+	p.queue.finish(&p.mixer)
 	p.state = audio.StateStopped
 	return err
 }

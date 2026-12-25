@@ -36,8 +36,8 @@ type Stream struct {
 // once before playing.
 //
 // The caller lends r and ring to the stream until it is configured again. Only Poll uses r, on
-// the goroutine that calls it. Do not call Configure while the stream is loaded in a player that
-// is not stopped, nor during a Poll.
+// the goroutine that calls it. Do not call Configure during a Poll, nor while the stream is
+// loaded in a player that is not stopped; see Player.Loading for when that ends.
 func (s *Stream) Configure(r io.ReaderAt, base int64, f Format, ring []byte) error {
 	n := len(ring)
 	if r == nil || base < 0 || n < 4 || n&(n-1) != 0 || n > 1<<30 {

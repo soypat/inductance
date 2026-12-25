@@ -63,7 +63,7 @@ func CheckSource(src Source) (f Format, view []byte, err error) {
 
 // Clip is a [Source] in memory. PCM may be at any alignment and is only read, so it can be in
 // flash. The caller owns it and lends it with the clip: neither field may change, nor PCM be
-// reused, while the clip is loaded in a player. Many clips may share the same PCM.
+// reused, while the clip is loaded in a player: see Player.Loading for when that ends. Many clips may share the same PCM.
 type Clip struct {
 	Fmt Format
 	PCM []byte

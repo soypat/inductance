@@ -448,7 +448,6 @@ func TestPlayerLifecycle(t *testing.T) {
 	for range 2 { // It can be started again.
 		check(p.Start(), nil)
 		check(p.Start(), inductance.ErrBusy)
-		check(p.Load(0, nil), inductance.ErrBusy)
 		// While starting, everything is taken, and only the gain of the bus remains.
 		cmds := append(slices.Repeat([]audio.Cmd{shot}, 20), bus)
 		if n := p.Submit(cmds); n != len(cmds) {
@@ -474,6 +473,176 @@ func TestPlayerLifecycle(t *testing.T) {
 		}
 		check(p.Stop(), nil)
 		check(p.Stop(), nil)
+	}
+}
+
+// TestLoadWhilePlaying replaces a sound between plays of it: each play has the sound of its time.
+func TestLoadWhilePlaying(t *testing.T) {
+	var d device
+	var p Player
+	if err := p.Configure(&d, Config{Rate: rate, Voices: 8, Sounds: 2, Queue: 8}); err != nil {
+		t.Fatal(err)
+	}
+	load := func(id audio.SoundID, level int16, want error) {
+		t.Helper()
+		if err := p.Load(id, flat(level, 1<<16)); err != want {
+			t.Fatalf("load: %v, want %v", err, want)
+		}
+	}
+	level := func() int16 {
+		var f [300]audio.Frame
+		d.src.ReadFrames(f[:])
+		return f[299].L()
+	}
+	loop := func(k audio.Key, s audio.SoundID) audio.Cmd {
+		return audio.Cmd{Op: audio.OpLoop, Key: k, Sound: s, Params: full(-1)}
+	}
+	expect := func(want int16) {
+		t.Helper()
+		if x := level(); x != want {
+			t.Fatalf("level %d, want %d", x, want)
+		}
+	}
+	load(0, 100, nil)
+	load(1, 1000, nil)
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	d.state = audio.StateRunning
+	p.Poll()
+	level()
+	p.Submit([]audio.Cmd{loop(1, 0), loop(2, 1)})
+	expect(1100)
+
+	// Only the voice of the replaced sound ends, and the loop is back when it is asked for.
+	load(0, 200, nil)
+	if !p.Loading() {
+		t.Error("not loading before the output reads")
+	}
+	expect(1000)
+	if p.Loading() {
+		t.Error("still loading after the output read")
+	}
+	p.Submit([]audio.Cmd{loop(1, 0)})
+	expect(1200)
+
+	// A command between two loads plays the first, and the second cuts it.
+	load(0, 300, nil)
+	p.Submit([]audio.Cmd{loop(1, 0)})
+	expect(1300)
+	load(0, 400, nil)
+	p.Submit([]audio.Cmd{loop(1, 0)})
+	p.Submit([]audio.Cmd{loop(3, 1)})
+	load(0, 500, nil)
+	expect(2000)
+
+	// A load that is refused changes nothing.
+	if err := p.Load(1, &audio.Clip{}); err != inductance.ErrFormat || p.Loading() {
+		t.Errorf("bad source: %v", err)
+	}
+	for i := range int16(maxLoads) {
+		load(0, 600+i, nil)
+	}
+	load(0, 9999, inductance.ErrBusy)
+	p.Submit([]audio.Cmd{loop(1, 0)})
+	expect(2603)
+
+	// What waits when the player stops is loaded, and what was submitted is not played.
+	load(0, 700, nil)
+	p.Submit([]audio.Cmd{loop(1, 0)})
+	src := d.src
+	if err := p.Stop(); err != nil || p.Loading() {
+		t.Fatal(err, p.Loading())
+	}
+	if err := p.Start(); err != nil || d.src != src {
+		t.Fatal(err)
+	}
+	d.state = audio.StateRunning
+	p.Poll()
+	expect(0)
+	p.Submit([]audio.Cmd{loop(1, 0)})
+	expect(700)
+}
+
+// TestLoadAheadOfItsCommands drains as a reader does that saw the commands before the latest were
+// written, and then sees a load that comes after them.
+func TestLoadAheadOfItsCommands(t *testing.T) {
+	m := newMixer(t, 2, flat(100, 1000))
+	q := queue{buf: make([]audio.Cmd, 8)}
+	s, err := m.check(0, flat(200, 1000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.write([]audio.Cmd{{Op: audio.OpLoop, Key: 1, Params: full(-1)}})
+	q.load(0, s)
+	seen := q.tail.Load()
+	q.tail.Store(0)
+	q.drain(m)
+	if !q.loading() || m.sounds[0].view[0] != 100 {
+		t.Error("the load overtook a command")
+	}
+	q.tail.Store(seen)
+	q.drain(m)
+	if q.loading() || m.sounds[0].view[0] != 200 || m.find(1) != nil {
+		t.Error("the load did not follow its command")
+	}
+}
+
+// TestReplacedSourceIsFree writes over samples as soon as the player says it may, for the race
+// detector, while a device reads.
+func TestReplacedSourceIsFree(t *testing.T) {
+	var p Player
+	if err := p.Configure(nil, DefaultConfig(rate, 4, 1)); err != nil {
+		t.Fatal(err)
+	}
+	clips := [2]*audio.Clip{flat(0, 256), flat(0, 256)}
+	if err := p.Load(0, clips[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	quit, done := make(chan struct{}), make(chan struct{})
+	mixed := false // Whether two generations of samples were heard at once.
+	go func() {
+		defer close(done)
+		var f [100]audio.Frame
+		for {
+			select {
+			case <-quit:
+				return
+			default:
+			}
+			p.ReadFrames(f[:])
+			for _, x := range f {
+				mixed = mixed || x.L()%7 != 0
+			}
+			runtime.Gosched()
+		}
+	}()
+	var l audio.List
+	l.Reset(make([]audio.Cmd, 0, 64))
+	for i := range 500 {
+		c := clips[(i+1)%2]
+		for j := range 256 {
+			binary.LittleEndian.PutUint16(c.PCM[2*j:], uint16(7*(i+1)))
+		}
+		if err := p.Load(0, c); err != nil {
+			t.Fatal(err)
+		}
+		l.Play(0, 0, 0, full(-1))
+		l.Flush(&p)
+		for n := 0; p.Loading(); n++ {
+			if n > 1<<22 {
+				t.Fatal("the load does not finish")
+			}
+			runtime.Gosched()
+		}
+	}
+	close(quit)
+	<-done
+	if mixed {
+		t.Error("heard samples of two generations")
 	}
 }
 
@@ -587,6 +756,7 @@ func TestNoAllocations(t *testing.T) {
 		l.Flush(&p)
 		file.Poll()
 		p.Poll()
+		p.Load(0, c)
 		p.ReadFrames(f)
 		p.Stats()
 	}); n != 0 {

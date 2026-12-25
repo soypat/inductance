@@ -244,14 +244,17 @@ audio.Source (samples) ──Load──▶ audio.Player
   | Memory | Owner | Lent to | Until |
   |---|---|---|---|
   | Command buffer | Game | `List` | `List.Reset` replaces it. `Submit` copies |
-  | `Source` and its samples | Game | Player, by `Load` | The slot is loaded again, or `Configure`. `soundweb` lets go once it has copied them |
+  | `Source` and its samples | Game | Player, by `Load` | Something else is loaded in the slot and `Loading` returns false, or `Configure`. `soundweb` lets go once it has copied them |
   | Ring and `io.ReaderAt` of a stream | Game | `Stream` | It is configured again |
   | Voices, sound table, queue | `mix.Player` | Nobody | `Configure` reuses them if their sizes stay |
   | Mix and scratch buffers | `mix.Mixer`, as arrays inside it | Nobody | It goes |
   | Frames on their way to the device | The output | `ReadFrames`, for the call | The call returns |
 
-  The audio thread reads samples without locks. That is safe because sounds are loaded only while
-  stopped, and an output that has returned from `Stop` reads no more.
+  The audio thread reads samples without locks. That is safe because it swaps sounds itself, when
+  it meets the load among the commands, and an output that has returned from `Stop` reads no more.
+- **Sounds load while others play.** A load takes effect in order with the commands around it, so
+  music goes on while a level's sounds are made. `Loading` tells when replaced samples may be
+  reused, which matters where RAM is reused rather than collected.
 - **Players may sound a little different.** Sound is not deterministic across backends, and the sim
   neither knows nor waits for what is heard.
 
@@ -565,6 +568,13 @@ for pathfinding damage tracking (`Recoil: rts/Sim/Misc/GlobalConstants.h`, `Quad
   into the cell beyond it. A body may then stand flush with a wall, and one cell wide fits a
   corridor one cell wide. A mirrored map also gives mirrored answers, the grid's share of section
   7's mirror symmetry. A body of no width has the cell of its point.
+- **A field read across ticks is state, and what reads it reads only that state.** A flow field
+  refreshed every few ticks and read in between is sim state, like any value agents act on. What
+  reads it, such as the next cell downhill, reads the distances alone and never the grid they were
+  searched over, so a state loaded between refreshes walks exactly as it did. The search and the
+  plane it runs on are scratch (section 8). Recoil leaves its paths out of saves and checksums
+  because a loaded game there need not continue identically (`Recoil:
+  rts/Sim/MoveTypes/GroundMoveType.cpp`, `PostLoad`); a lockstep game must.
 
 ## 12. Parallelism
 
@@ -1481,6 +1491,41 @@ revisit it. Changing one follows section 1 like any other change and updates its
   box moving diagonally starts its outer rays past its corners, and testing those cells refused
   paths that moved away from a wall. Moves under a quarter of a cell need only the fit at the end.
   *Revisit when* monsters catch on corners that `Walk` passed: sweep the body exactly.
+- **Flow fields: `uint16` distances, two metrics as two methods.** `Field` holds only the
+  distances, (w+2)(h+2) of them with a closed border, 2 B per cell of state. `Search` holds the
+  scratch: a byte plane of open cells and a queue of `uint32` indices.
+  - `SpreadSides` is zombies' breadth-first search, 5 B of scratch per cell. On zombies' map,
+    `Resolve` and `SpreadSides` together take 0.88 of zombies' own refresh and give the same
+    distance at every one of its 4519 reached cells. The search alone matches the scratch
+    prototype's speed.
+  - `SpreadOctile` steps 2 to a side and 3 to a corner it does not cut, by Dial's buckets: a ring
+    of 4 queues, 17 B of scratch per cell. It costs 2.7 times `SpreadSides` on zombies' map, and
+    4.8 times on a map of scattered single-cell walls, where more cells are queued twice. It runs
+    at 1.05 of the prototype's time: separate bucket slices saved 6.5%, and working out the step
+    distances once per distance saved 2.5%.
+  - Distances stop at 65534. Saturating them costs octile about 5%, and spares a second loop for
+    paths past 32k steps.
+  - `Downhill` takes 6.7 ns at the slow clock.
+
+  *Revisit when* a game needs terrain costs: Dial's buckets take weights, as one more method.
+- **One refresh is one call, as Recoil's searches are.** Neither Recoil nor BAR splits a search
+  across frames. Each search runs whole, on a worker, and results are applied in a fixed order
+  (`Recoil: rts/Sim/Path/QTPFS/PathManager.cpp`). What they spread over frames is many small
+  jobs: repairs after map damage at most 16 sectors a frame, and repaths over 30 frames. Here,
+  several fields go on different ticks with section 10's offsets, or on one tick through
+  `par.For` with a `Search` per worker. Splitting one search would make its plane, queue and
+  cursor state, 7 B more per cell. *Revisit when* one refresh passes about 1 ms, near 500k cells
+  for sides or 200k for octile at full clock.
+- **`Resolve` reads the whole grid each refresh.** It is a fifth of a sides refresh on zombies'
+  map, and 1.6 times the prototype's pass over booleans, because it reads kinds, rules and gates.
+  *Revisit when* it dominates, for example many fields over one large plane: `Search` would keep
+  its plane and resolve only rectangles marked dirty, as Recoil's damage queue does. SIMD fits it
+  too: `PermuteOrZero` maps 16 kinds a row at a time when nothing is gated.
+- **Distances, not directions.** `Downhill` works out the way at each call: 8 reads. *Revisit
+  when* thousands of agents read one field: a plane of directions keeps the signature.
+- **A field covers one rectangle.** A streamed world would resolve its window chunk by chunk.
+  Worlds larger than a window need a field per sector with portals between them, as Supreme
+  Commander 2 does. *Revisit when* the chunk tier is built.
 - **Desktop present path: a GL 3.3 core blit.** `presentgl` uploads the image into a texture with
   `TexSubImage2D` and blits it with `BlitFramebuffer`, nearest filtering, flipping y. That is one
   copy of 4 B per pixel per frame, from the CPU to the driver. *Revisit when* the WebGPU surface
@@ -1502,6 +1547,11 @@ revisit it. Changing one follows section 1 like any other change and updates its
     unknown.
   - *Every source goes through one path*: a block's frames are read, then mixed. A source with a
     view skips the copy.
+
+  - *Loading while playing* uses a ring of 4 loads beside the commands: 256 B on 64-bit targets, 176 B
+    on 32-bit ones, and two atomic loads per read of the output. A fifth load before the output
+    reads gets `ErrBusy`. Voices of a replaced sound are cut, not faded: fading them would take a
+    copy of the slot per voice, 56 B.
 
   *Revisit when* high rates alias audibly, or mixing shows in a microcontroller's profile.
 - **oto is an output, not the interface.** One oto player reads the mixer. oto's own interface

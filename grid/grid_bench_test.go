@@ -223,3 +223,50 @@ func BenchmarkRestart(b *testing.B) {
 	w.Start(be.ps[0], be.dirs[0], 16)
 	versus(b, 0, func(i int) { w.Start(be.ps[i%benchRays], be.dirs[0], 16) }, func(i int) { w.Restart(be.ps[i%benchRays], 16) })
 }
+
+// BenchmarkField fills fields on a map the size of zombies' level, from four goals.
+// Resolve and Downhill run alone; Spread pairs a: SpreadSides with b: SpreadOctile, per
+// reached cell.
+func BenchmarkField(b *testing.B) {
+	const wd, h = 56, 92
+	r := rng.New(10)
+	q := randomWorld(b, &r, 16, wd, h, 12).query()
+	var goals []Cell
+	for len(goals) < 4 {
+		if x, y := r.IntN(wd), r.IntN(h); q.Top(x, y) == 0 {
+			goals = append(goals, Cell{x, y})
+		}
+	}
+	var s Search
+	var f Field
+	s.Allocate(wd, h, true)
+	f.Allocate(wd, h)
+	s.Resolve(q)
+	s.SpreadSides(&f, goals)
+	var reached []Cell
+	for y := range h {
+		for x := range wd {
+			if f.Dist(x, y) != Unreachable {
+				reached = append(reached, Cell{x, y})
+			}
+		}
+	}
+	b.Run("Resolve", func(b *testing.B) {
+		for b.Loop() {
+			s.Resolve(q)
+		}
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/(wd*h), "ns/cell")
+	})
+	b.Run("Spread", func(b *testing.B) {
+		// versus divides by cells/benchRays per op: pass the reached cells that many times.
+		versus(b, len(reached)*benchRays, func(int) { s.SpreadSides(&f, goals) }, func(int) { s.SpreadOctile(&f, goals) })
+	})
+	b.Run("Downhill", func(b *testing.B) {
+		i := 0
+		for b.Loop() {
+			c := reached[i%len(reached)]
+			f.Downhill(c.X, c.Y)
+			i++
+		}
+	})
+}

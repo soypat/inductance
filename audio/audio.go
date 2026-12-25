@@ -11,8 +11,9 @@
 // Whoever makes a buffer owns it, and lends it as follows:
 //   - The buffer of a [List] is the caller's, lent until Reset replaces it. Submit copies commands.
 //   - A [Source], with the samples behind it, is the caller's, lent to a player by Load. Neither
-//     modify nor reuse them until the player is stopped and the slot is loaded again, or the
-//     player is configured again. Stopping alone does not end the loan: Start may play them.
+//     modify nor reuse them until something else is loaded in the slot and then Loading returns
+//     false, or the player is configured again. Stopping alone does not end the loan: Start may
+//     play them.
 //   - The ring of a [Stream] is lent until the stream is configured again. Only the stream
 //     touches it.
 //   - What a player allocates in its Configure is its own, and no method returns any of it.
@@ -126,10 +127,18 @@ type Stats struct {
 // No method blocks: what takes time is started and then finished by Poll, so a blocking wrapper
 // is a loop over Poll with a backoff.
 type Player interface {
-	// Load puts src in slot id. The player may keep src and read its samples until the slot is
-	// loaded again or the player is configured again: they must not change until then. A nil
-	// src empties the slot. It returns inductance.ErrBusy unless stopped.
+	// Load puts src in slot id, also while sounds play. Commands submitted later play src; the
+	// voices that play what was there end, and a loop starts again with src at its next OpLoop.
+	// A nil src empties the slot. It returns inductance.ErrBusy, and changes nothing, if too
+	// many loads are unfinished: try again next frame. If the output is not running they may
+	// not finish until it does, so load what a game needs from the start before Start.
+	//
+	// The player may keep src and read its samples until the slot is loaded again, or the
+	// player configured: they must not change until then. See Loading.
 	Load(id SoundID, src Source) error
+	// Loading reports whether any Load is unfinished. While it is, the player may still read
+	// the sources that were replaced. Once it returns false, they are the caller's again.
+	Loading() bool
 	// Start opens the output and returns at once. Poll reports when it runs.
 	Start() error
 	// Poll advances pending work and returns the output's state. Call it every frame. The error

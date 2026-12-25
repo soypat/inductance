@@ -143,28 +143,42 @@ func (m *Mixer) Reset() {
 // its view if it has one, until the slot is loaded again or Configure: the caller must not change
 // the samples until then. A nil src empties the slot.
 func (m *Mixer) Load(id audio.SoundID, src audio.Source) error {
+	s, err := m.check(id, src)
+	if err != nil {
+		return err
+	}
+	m.swap(id, s)
+	return nil
+}
+
+// check returns what to swap into slot id to load src. It only reads what Configure set, so it
+// may run while another goroutine mixes.
+func (m *Mixer) check(id audio.SoundID, src audio.Source) (sound, error) {
 	if int(id) >= len(m.sounds) {
-		return inductance.ErrConfig
+		return sound{}, inductance.ErrConfig
 	}
-	var s sound
-	if src != nil {
-		f, view, err := audio.CheckSource(src)
-		if err != nil {
-			return err
-		}
-		step := uint64(f.Rate) << fix.FracBits / uint64(m.cfg.Rate)
-		if step == 0 || step > 256<<fix.FracBits {
-			return inductance.ErrFormat
-		}
-		s = sound{src: src, view: view, fmt: f, step: uint32(step)}
+	if src == nil {
+		return sound{}, nil
 	}
+	f, view, err := audio.CheckSource(src)
+	if err != nil {
+		return sound{}, err
+	}
+	step := uint64(f.Rate) << fix.FracBits / uint64(m.cfg.Rate)
+	if step == 0 || step > 256<<fix.FracBits {
+		return sound{}, inductance.ErrFormat
+	}
+	return sound{src: src, view: view, fmt: f, step: uint32(step)}, nil
+}
+
+// swap puts s in slot id and ends the voices that play what was there.
+func (m *Mixer) swap(id audio.SoundID, s sound) {
 	for i := range m.voices {
 		if v := &m.voices[i]; v.active && v.sound == id {
 			v.active = false
 		}
 	}
 	m.sounds[id] = s
-	return nil
 }
 
 // Stats returns the counters since Configure or Reset.
