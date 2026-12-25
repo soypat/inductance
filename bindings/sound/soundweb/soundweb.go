@@ -1,0 +1,495 @@
+//go:build js
+
+// Package soundweb plays sounds with the browser's Web Audio API. The browser mixes on a thread
+// of its own, so a slow frame of the page is not heard. To mix in Go instead, put an
+// audio/mix.Player on sound/soundoto, which works in browsers too: both are an audio.Player.
+package soundweb
+
+import (
+	"encoding/binary"
+	"errors"
+	"math"
+	"syscall/js"
+
+	"github.com/soypat/inductance"
+	"github.com/soypat/inductance/audio"
+)
+
+var _ audio.Player = (*Player)(nil)
+
+var errNoAudio = errors.New("soundweb: no AudioContext in this browser")
+
+const (
+	chunkLen   = 4096 // Frames copied to the browser at a time.
+	pollChunks = 16   // Most chunks a Poll reads of each source without a view: 1.5 s at 44.1 kHz.
+
+	shortestFade = 0.002 // Seconds. Shorter ones click.
+)
+
+// The page's gestures that let a browser start sound.
+var gestures = [...]string{"pointerup", "touchend", "keydown"}
+
+// Config sizes a [Player].
+type Config struct {
+	Voices int // Sounds playing at once, at most 256. The browser holds three nodes for each.
+	Sounds int // Slots in the table of sounds, at most 65536.
+}
+
+// Player implements audio.Player. It chooses voices as audio/mix does. Its sound differs a
+// little: the browser resamples and limits in its own way, and panning a stereo sound mixes one
+// side into the other. Stats.Clipped stays 0, as the browser does not tell.
+//
+// The browser keeps a copy of every sound, as 32-bit floats: twice the size of the source. One
+// without a view, such as an audio.Stream, is copied over many Polls and is heard once it is
+// complete, so a stream saves no memory here. Once copied, the player lets go of the source: its
+// samples may change, and are garbage if nobody else holds them. Like every syscall/js user it allocates in the
+// calls it makes to JavaScript, about ten when a sound starts.
+type Player struct {
+	state  audio.State
+	voices []voice
+	sounds []sound
+	gains  [audio.MaxBuses]float32
+	stats  audio.Stats
+
+	ctx       js.Value // AudioContext, made by the first Start.
+	out       js.Value // Compressor before the speakers: many sounds at once must not crackle.
+	buses     [audio.MaxBuses]js.Value
+	onGesture js.Func
+
+	// To copy samples: chunk views the memory of raw.
+	pcm    []byte
+	floats []byte
+	raw    js.Value // Uint8Array.
+	chunk  js.Value // Float32Array.
+}
+
+type sound struct {
+	src    audio.Source // What is being copied. nil once all of it is.
+	fmt    audio.Format // The zero value if the slot is empty.
+	buffer js.Value     // AudioBuffer.
+	loaded uint32       // Frames copied so far.
+}
+
+type voice struct {
+	key      audio.Key
+	sound    audio.SoundID
+	bus      audio.Bus
+	priority uint8
+	active   bool
+	loop     bool
+	stopping bool // Fading out to end. It no longer has a key.
+	params   audio.Params
+	end      float64 // Time of the context at which it is over.
+
+	src       js.Value // AudioBufferSourceNode of the sound being played.
+	gain, pan js.Value // Kept from one sound to the next.
+}
+
+// Configure sets the numbers of voices and sounds and empties the table of sounds. It returns
+// ErrBusy unless stopped.
+func (p *Player) Configure(cfg Config) error {
+	if p.state != audio.StateStopped {
+		return inductance.ErrBusy
+	}
+	if cfg.Voices <= 0 || cfg.Voices > 256 || cfg.Sounds <= 0 || cfg.Sounds > 1<<16 {
+		return inductance.ErrConfig
+	}
+	if len(p.voices) != cfg.Voices {
+		p.voices = make([]voice, cfg.Voices)
+	}
+	p.sounds = make([]sound, cfg.Sounds)
+	for i := range p.gains {
+		p.gains[i] = 1
+	}
+	if p.pcm == nil {
+		p.pcm = make([]byte, chunkLen*4)
+		p.floats = make([]byte, chunkLen*4)
+		p.chunk = js.Global().Get("Float32Array").New(chunkLen)
+		p.raw = js.Global().Get("Uint8Array").New(p.chunk.Get("buffer"))
+	}
+	return nil
+}
+
+// Load implements audio.Player. It copies a source that has a view before it returns.
+func (p *Player) Load(id audio.SoundID, src audio.Source) error {
+	if p.state != audio.StateStopped {
+		return inductance.ErrBusy
+	}
+	if int(id) >= len(p.sounds) {
+		return inductance.ErrConfig
+	}
+	s := &p.sounds[id]
+	if src == nil {
+		*s = sound{}
+		return nil
+	}
+	f, view, err := audio.CheckSource(src)
+	if err != nil {
+		return err
+	}
+	if f.Rate < 8000 || f.Rate > 96000 { // What every browser must take.
+		return inductance.ErrFormat
+	}
+	*s = sound{src: src, fmt: f, buffer: js.Global().Get("AudioBuffer").New(map[string]any{
+		"length": int(f.Frames), "numberOfChannels": int(f.Channels), "sampleRate": int(f.Rate),
+	})}
+	if view != nil {
+		if err := p.fetch(s, math.MaxInt); err != nil {
+			*s = sound{}
+			return err
+		}
+	}
+	return nil
+}
+
+// fetch copies the next chunks of s to the browser, at most as many as given, until the source
+// has no more for now. It lets go of the source after the last one.
+func (p *Player) fetch(s *sound, chunks int) error {
+	size := s.fmt.FrameSize()
+	for ; chunks > 0 && s.loaded < s.fmt.Frames; chunks-- {
+		n, err := s.src.ReadPCM(p.pcm[:chunkLen*size], s.loaded)
+		if err != nil {
+			return err
+		}
+		frames := n / size
+		if frames == 0 {
+			return nil
+		}
+		for ch := range int(s.fmt.Channels) {
+			for i := range frames {
+				x := int16(binary.LittleEndian.Uint16(p.pcm[i*size+2*ch:]))
+				binary.LittleEndian.PutUint32(p.floats[4*i:], math.Float32bits(float32(x)/32768))
+			}
+			js.CopyBytesToJS(p.raw, p.floats[:4*frames])
+			s.buffer.Call("copyToChannel", p.chunk.Call("subarray", 0, frames), ch, int(s.loaded))
+		}
+		s.loaded += uint32(frames)
+	}
+	if s.loaded == s.fmt.Frames {
+		s.src = nil
+	}
+	return nil
+}
+
+// Start implements audio.Player.
+func (p *Player) Start() error {
+	if p.state != audio.StateStopped {
+		return inductance.ErrBusy
+	}
+	if len(p.voices) == 0 {
+		return inductance.ErrConfig
+	}
+	if p.ctx.IsUndefined() {
+		class := js.Global().Get("AudioContext")
+		if !class.Truthy() {
+			return errNoAudio
+		}
+		p.ctx = class.New()
+		p.out = p.ctx.Call("createDynamicsCompressor")
+		p.out.Get("threshold").Set("value", -8)
+		p.out.Get("ratio").Set("value", 4)
+		p.out.Get("attack").Set("value", 0.008) // Lets the crack of a shot through.
+		p.out.Get("release").Set("value", 0.09)
+		p.out.Call("connect", p.ctx.Get("destination"))
+		for i := range p.buses {
+			p.buses[i] = p.ctx.Call("createGain")
+			p.buses[i].Call("connect", p.out)
+		}
+	}
+	now := p.now()
+	for i, g := range p.gains {
+		glide(p.buses[i].Get("gain"), g, now, 0)
+	}
+	p.stats = audio.Stats{}
+	p.state = audio.StateStarting
+	p.onGesture = js.FuncOf(func(js.Value, []js.Value) any {
+		if p.ctx.Get("state").String() != "running" {
+			p.ctx.Call("resume")
+		}
+		return nil
+	})
+	for _, name := range gestures {
+		js.Global().Get("document").Call("addEventListener", name, p.onGesture)
+	}
+	p.ctx.Call("resume") // Enough if the user has used the page already.
+	_, err := p.Poll()
+	return err
+}
+
+// Poll implements audio.Player. The player starts, and goes back to starting, as the browser
+// allows sound or takes it away.
+func (p *Player) Poll() (audio.State, error) {
+	if p.state == audio.StateStopped {
+		return p.state, nil
+	}
+	if p.ctx.Get("state").String() == "running" {
+		p.state = audio.StateRunning
+	} else {
+		p.state = audio.StateStarting
+	}
+	for i := range p.sounds {
+		if s := &p.sounds[i]; s.src != nil {
+			if err := p.fetch(s, pollChunks); err != nil {
+				p.stats.Starved++
+				*s = sound{} // Broken: the rest go on without it.
+			}
+		}
+	}
+	p.reap(p.now())
+	return p.state, nil
+}
+
+// Submit implements audio.Player. It always takes all of cmds.
+func (p *Player) Submit(cmds []audio.Cmd) int {
+	running := p.state == audio.StateRunning
+	var now float64
+	if running && len(cmds) > 0 {
+		now = p.now()
+		p.reap(now)
+	}
+	for i := range cmds {
+		c := &cmds[i]
+		fade := float64(c.FadeMs) / 1000
+		if c.Op == audio.OpBus {
+			q, ok := (audio.Params{Gain: c.Gain}).Clamp()
+			if ok && c.Bus < audio.MaxBuses && q.Gain != p.gains[c.Bus] {
+				p.gains[c.Bus] = q.Gain
+				if running {
+					glide(p.buses[c.Bus].Get("gain"), q.Gain, now, max(fade, shortestFade))
+				}
+			}
+			continue
+		}
+		if !running {
+			continue
+		}
+		switch c.Op {
+		case audio.OpPlay, audio.OpLoop:
+			p.play(c, now, fade)
+		case audio.OpSet:
+			q, ok := c.Params.Clamp()
+			if v := p.find(c.Key); v != nil && ok {
+				v.set(q, now, max(fade, shortestFade))
+			}
+		case audio.OpStop:
+			if v := p.find(c.Key); v != nil {
+				v.stop(now, fade)
+			}
+		case audio.OpStopAll:
+			for i := range p.voices {
+				if v := &p.voices[i]; v.active && !v.stopping {
+					v.stop(now, fade)
+				}
+			}
+		}
+	}
+	return len(cmds)
+}
+
+// Stop implements audio.Player.
+func (p *Player) Stop() error {
+	if p.state == audio.StateStopped {
+		return nil
+	}
+	for i := range p.voices {
+		if v := &p.voices[i]; v.active {
+			v.cut()
+		}
+	}
+	for _, name := range gestures {
+		js.Global().Get("document").Call("removeEventListener", name, p.onGesture)
+	}
+	p.onGesture.Release()
+	p.ctx.Call("suspend")
+	p.state = audio.StateStopped
+	return nil
+}
+
+// Stats implements audio.Player.
+func (p *Player) Stats() audio.Stats {
+	st := p.stats
+	for i := range p.voices {
+		if p.voices[i].active {
+			st.Voices++
+		}
+	}
+	return st
+}
+
+func (p *Player) now() float64 { return p.ctx.Get("currentTime").Float() }
+
+// reap frees the voices that are over.
+func (p *Player) reap(now float64) {
+	for i := range p.voices {
+		if v := &p.voices[i]; v.active && now >= v.end {
+			v.cut()
+		}
+	}
+}
+
+// find returns the voice named k, or nil.
+func (p *Player) find(k audio.Key) *voice {
+	if k == 0 {
+		return nil
+	}
+	for i := range p.voices {
+		if v := &p.voices[i]; v.active && v.key == k {
+			return v
+		}
+	}
+	return nil
+}
+
+func (p *Player) play(c *audio.Cmd, now, fade float64) {
+	loop := c.Op == audio.OpLoop
+	q, ok := c.Params.Clamp()
+	if !ok || c.Bus >= audio.MaxBuses || loop && c.Key == 0 ||
+		int(c.Sound) >= len(p.sounds) || p.sounds[c.Sound].fmt.Frames == 0 {
+		return
+	}
+	s := &p.sounds[c.Sound]
+	if v := p.find(c.Key); v != nil {
+		if loop && v.sound == c.Sound {
+			if !v.loop {
+				v.loop, v.end = true, math.Inf(1)
+				v.src.Set("loop", true)
+			}
+			if v.bus != c.Bus {
+				v.connect(p.buses[c.Bus], c.Bus)
+			}
+			v.priority = c.Priority
+			v.set(q, now, max(fade, shortestFade))
+			return
+		}
+		v.stop(now, 0)
+	}
+	if loop && q.Gain == 0 {
+		return
+	}
+	if s.loaded < s.fmt.Frames {
+		p.stats.Starved++
+		return
+	}
+	v := p.take(c.Priority)
+	if v == nil {
+		return
+	}
+	if v.active {
+		v.cut()
+	}
+	if v.gain.IsUndefined() {
+		v.gain, v.pan = p.ctx.Call("createGain"), p.ctx.Call("createStereoPanner")
+		v.gain.Call("connect", v.pan)
+	}
+	v.key, v.sound, v.priority = c.Key, c.Sound, c.Priority
+	v.active, v.loop, v.stopping, v.params = true, loop, false, q
+	v.connect(p.buses[c.Bus], c.Bus)
+
+	level, side := v.gain.Get("gain"), v.pan.Get("pan")
+	side.Call("cancelScheduledValues", 0)
+	glide(side, q.Pan, now, 0)
+	level.Call("cancelScheduledValues", 0)
+	if loop || fade > 0 {
+		glide(level, 0, now, 0)
+		glide(level, q.Gain, now, max(fade, shortestFade))
+	} else {
+		glide(level, q.Gain, now, 0)
+	}
+	v.src = p.ctx.Call("createBufferSource")
+	v.src.Set("buffer", s.buffer)
+	v.src.Set("loop", loop)
+	v.src.Get("playbackRate").Set("value", q.Rate)
+	v.src.Call("connect", v.gain)
+	v.src.Call("start")
+	v.end = math.Inf(1)
+	if !loop {
+		v.end = now + float64(s.fmt.Frames)/float64(s.fmt.Rate)/float64(q.Rate)
+	}
+}
+
+// take returns a voice to play on, by the rules of audio/mix: a free one, else one fading out,
+// else the one of lowest priority, then the quietest. It returns nil if all outrank priority.
+func (p *Player) take(priority uint8) *voice {
+	var best *voice
+	for i := range p.voices {
+		v := &p.voices[i]
+		if !v.active {
+			return v
+		}
+		if best == nil || p.less(v, best) {
+			best = v
+		}
+	}
+	if !best.stopping {
+		if best.priority > priority {
+			p.stats.Refused++
+			return nil
+		}
+		p.stats.Stolen++
+	}
+	return best
+}
+
+func (p *Player) less(v, w *voice) bool {
+	if v.stopping != w.stopping {
+		return v.stopping
+	}
+	if v.priority != w.priority {
+		return v.priority < w.priority
+	}
+	return v.params.Gain*p.gains[v.bus] < w.params.Gain*p.gains[w.bus]
+}
+
+// connect sends v to a bus.
+func (v *voice) connect(node js.Value, bus audio.Bus) {
+	v.pan.Call("disconnect")
+	v.pan.Call("connect", node)
+	v.bus = bus
+}
+
+// set moves v to q. Each call crosses into the browser, so only changes that can be heard do.
+func (v *voice) set(q audio.Params, now, fade float64) {
+	if differs(q.Gain, v.params.Gain, 0.004) || q.Gain == 0 && v.params.Gain != 0 {
+		v.params.Gain = q.Gain
+		glide(v.gain.Get("gain"), q.Gain, now, fade)
+	}
+	if differs(q.Pan, v.params.Pan, 0.01) {
+		v.params.Pan = q.Pan
+		glide(v.pan.Get("pan"), q.Pan, now, fade)
+	}
+	if differs(q.Rate, v.params.Rate, 0.001) {
+		if !v.loop {
+			v.end = now + max(v.end-now, 0)*float64(v.params.Rate)/float64(q.Rate)
+		}
+		v.params.Rate = q.Rate
+		v.src.Get("playbackRate").Set("value", q.Rate)
+	}
+}
+
+func differs(a, b, by float32) bool { return a-b > by || b-a > by }
+
+// stop fades v out. Its key is free at once.
+func (v *voice) stop(now, fade float64) {
+	fade = max(fade, shortestFade)
+	v.key, v.stopping = 0, true
+	glide(v.gain.Get("gain"), 0, now, fade)
+	v.end = min(v.end, now+2*fade) // By then a glide is at 0.2%.
+	v.src.Call("stop", v.end)
+}
+
+// cut ends v at once.
+func (v *voice) cut() {
+	v.src.Call("stop")
+	v.src.Call("disconnect")
+	v.src = js.Value{}
+	v.key, v.active = 0, false
+}
+
+// glide moves an AudioParam to x: most of the way within fade seconds, or at once if fade is 0.
+func glide(param js.Value, x float32, now, fade float64) {
+	if fade == 0 {
+		param.Call("setValueAtTime", x, now)
+		return
+	}
+	param.Call("setTargetAtTime", x, now, fade/3)
+}

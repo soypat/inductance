@@ -1,0 +1,184 @@
+//go:build js
+
+package soundweb
+
+import (
+	"math"
+	"slices"
+	"syscall/js"
+	"testing"
+
+	"github.com/soypat/inductance"
+	"github.com/soypat/inductance/audio"
+)
+
+// fake stands in for a browser: a clock moved by hand, and nodes that remember the last value of
+// their params. Run the tests on node: go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec".
+const fake = `
+globalThis.document = {addEventListener(){}, removeEventListener(){}};
+class Param { value = 0; setValueAtTime(x) { this.value = x; } setTargetAtTime(x) { this.value = x; } cancelScheduledValues() {} }
+class Node {
+	constructor() { for (const p of ["gain", "pan", "playbackRate", "threshold", "ratio", "attack", "release"]) this[p] = new Param(); }
+	connect() {} disconnect() {} start() { fakeStarts++; } stop() {}
+}
+globalThis.fakeStarts = 0;
+globalThis.AudioContext = class {
+	constructor() { globalThis.fakeCtx = this; this.state = "suspended"; this.currentTime = 0; }
+	resume() {} suspend() { this.state = "suspended"; }
+	createGain() { return new Node(); } createStereoPanner() { return new Node(); }
+	createBufferSource() { return new Node(); } createDynamicsCompressor() { return new Node(); }
+};
+globalThis.AudioBuffer = class {
+	constructor(o) { this.data = Array.from({length: o.numberOfChannels}, () => new Float32Array(o.length)); globalThis.fakeBuffer = this; }
+	copyToChannel(src, ch, off) { this.data[ch].set(src, off); }
+};`
+
+// chunked is a source without a view that hands out a few frames at a time.
+type chunked struct{ audio.Clip }
+
+func (c *chunked) View() ([]byte, bool) { return nil, false }
+func (c *chunked) ReadPCM(dst []byte, off uint32) (int, error) {
+	return c.Clip.ReadPCM(dst[:min(len(dst), 100)], off)
+}
+
+func newPlayer(t *testing.T, voices int) *Player {
+	t.Helper()
+	js.Global().Call("eval", fake)
+	p := new(Player)
+	if err := p.Configure(Config{Voices: voices, Sounds: 3}); err != nil {
+		t.Fatal(err)
+	}
+	// Sound 0 lasts a second, and 1 too but it arrives in pieces. 2 is empty.
+	ramp := make([]byte, 2*8000)
+	for i := range 8000 {
+		ramp[2*i], ramp[2*i+1] = byte(i), byte(i>>8)
+	}
+	clip := audio.Clip{Fmt: audio.Format{Rate: 8000, Frames: 8000, Channels: 1}, PCM: ramp}
+	for id, src := range []audio.Source{&clip, &chunked{clip}} {
+		if err := p.Load(audio.SoundID(id), src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return p
+}
+
+func run(t *testing.T, p *Player) {
+	t.Helper()
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	js.Global().Get("fakeCtx").Set("state", "running")
+	if s, err := p.Poll(); s != audio.StateRunning || err != nil {
+		t.Fatal(s, err)
+	}
+}
+
+func at(seconds float64) { js.Global().Get("fakeCtx").Set("currentTime", seconds) }
+
+func cmd(op audio.Op, k audio.Key, priority uint8, gain, rate float32) audio.Cmd {
+	return audio.Cmd{Op: op, Key: k, Priority: priority, Params: audio.Params{Gain: gain, Rate: rate}}
+}
+
+func (p *Player) keys() (ks []audio.Key) {
+	for k := audio.Key(1); k <= 5; k++ {
+		if p.find(k) != nil {
+			ks = append(ks, k)
+		}
+	}
+	return ks
+}
+
+func TestVoices(t *testing.T) {
+	nan := float32(math.NaN())
+	const play, loop, set, stop = audio.OpPlay, audio.OpLoop, audio.OpSet, audio.OpStop
+	for _, tt := range []struct {
+		name            string
+		cmds            []audio.Cmd
+		later           float64 // Seconds until looking.
+		left            []audio.Key
+		voices          int
+		stolen, refused uint32
+	}{
+		{"once", []audio.Cmd{cmd(play, 1, 0, 1, 1)}, 0.9, []audio.Key{1}, 1, 0, 0},
+		{"over", []audio.Cmd{cmd(play, 1, 0, 1, 1)}, 1.1, nil, 0, 0, 0},
+		{"slow", []audio.Cmd{cmd(play, 1, 0, 1, 0.5)}, 1.9, []audio.Key{1}, 1, 0, 0},
+		{"slowed", []audio.Cmd{cmd(play, 1, 0, 1, 1), cmd(set, 1, 0, 1, 0.5)}, 1.9, []audio.Key{1}, 1, 0, 0},
+		{"loop", []audio.Cmd{cmd(loop, 1, 0, 1, 1), cmd(loop, 1, 0, 0.5, 1)}, 100, []audio.Key{1}, 1, 0, 0},
+		{"stopped", []audio.Cmd{cmd(loop, 1, 0, 1, 1), cmd(stop, 1, 0, 0, 0)}, 0.1, nil, 0, 0, 0},
+		{"fading", []audio.Cmd{cmd(loop, 1, 0, 1, 1), {Op: stop, Key: 1, FadeMs: 200}}, 0.1, nil, 1, 0, 0},
+		{"lowest priority", []audio.Cmd{cmd(play, 1, 5, 0.1, 1), cmd(play, 2, 4, 1, 1), cmd(play, 3, 5, 1, 1)}, 0, []audio.Key{1, 3}, 2, 1, 0},
+		{"quietest", []audio.Cmd{cmd(play, 1, 5, 1, 1), cmd(play, 2, 5, 0.5, 1), cmd(play, 3, 5, 1, 1)}, 0, []audio.Key{1, 3}, 2, 1, 0},
+		{"refused", []audio.Cmd{cmd(play, 1, 5, 1, 1), cmd(play, 2, 5, 1, 1), cmd(play, 3, 4, 1, 1)}, 0, []audio.Key{1, 2}, 2, 0, 1},
+		{"nonsense", []audio.Cmd{{}, cmd(play, 1, 0, nan, 1), {Op: play, Key: 1, Sound: 2, Params: audio.Params{Gain: 1}}, {Op: play, Key: 1, Sound: 99}, cmd(loop, 0, 0, 1, 1), cmd(loop, 1, 0, 0, 1), {Op: play, Key: 1, Bus: 99}}, 0, nil, 0, 0, 0},
+	} {
+		p := newPlayer(t, 2)
+		run(t, p)
+		if n := p.Submit(tt.cmds); n != len(tt.cmds) {
+			t.Errorf("%s: took %d", tt.name, n)
+		}
+		at(tt.later)
+		if _, err := p.Poll(); err != nil {
+			t.Error(err)
+		}
+		if st := p.Stats(); !slices.Equal(p.keys(), tt.left) || st.Voices != tt.voices || st.Stolen != tt.stolen || st.Refused != tt.refused {
+			t.Errorf("%s: %v left, %+v", tt.name, p.keys(), st)
+		}
+	}
+}
+
+func TestLifecycle(t *testing.T) {
+	p := newPlayer(t, 2)
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Load(0, nil); err != inductance.ErrBusy {
+		t.Errorf("load while started: %v", err)
+	}
+	bus := audio.Cmd{Op: audio.OpBus, Bus: 1, Params: audio.Params{Gain: 0.25}}
+	p.Submit([]audio.Cmd{cmd(audio.OpPlay, 1, 0, 1, 1), bus})
+	if n := js.Global().Get("fakeStarts").Int(); n != 0 {
+		t.Errorf("%d sounds started before the user allowed any", n)
+	}
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	run(t, p)
+	if g := p.buses[1].Get("gain").Get("value").Float(); g != 0.25 {
+		t.Errorf("bus gain %v was not kept", g)
+	}
+	p.Submit([]audio.Cmd{cmd(audio.OpPlay, 1, 0, 1, 1)})
+	if n := js.Global().Get("fakeStarts").Int(); n != 1 {
+		t.Errorf("%d sounds started", n)
+	}
+	if err := p.Stop(); err != nil || p.Stats().Voices != 0 {
+		t.Error(err, p.Stats())
+	}
+}
+
+func TestSourceWithoutView(t *testing.T) {
+	p := newPlayer(t, 2)
+	if p.sounds[0].src != nil || p.sounds[1].src == nil {
+		t.Error("the source with a view was kept, or the other was not")
+	}
+	run(t, p)
+	c := audio.Cmd{Op: audio.OpLoop, Key: 1, Sound: 1, Params: audio.Params{Gain: 1, Rate: 1}}
+	polls := 0
+	for ; p.find(1) == nil && polls < 100; polls++ {
+		p.Submit([]audio.Cmd{c})
+		if _, err := p.Poll(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if polls < 2 || p.find(1) == nil || p.Stats().Starved == 0 {
+		t.Errorf("after %d polls: %+v", polls, p.Stats())
+	}
+	if p.sounds[1].src != nil {
+		t.Error("the source was kept after its last sample")
+	}
+	data := js.Global().Get("fakeBuffer").Get("data").Index(0)
+	for i := 0; i < 8000; i += 7 {
+		if x := data.Index(i).Float(); x != float64(i)/32768 {
+			t.Fatalf("frame %d is %v", i, x)
+		}
+	}
+}

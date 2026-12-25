@@ -1,0 +1,527 @@
+// Package mix is the engine's own sound mixer. A [Mixer] adds up voices on one thread, in
+// integers only, so it suits processors without floating point. A [Player] puts a lock-free
+// queue in front of one and implements audio.Player over any [Output].
+package mix
+
+import (
+	"encoding/binary"
+	"unsafe"
+
+	"github.com/soypat/inductance"
+	"github.com/soypat/inductance/audio"
+	"github.com/soypat/inductance/fix"
+)
+
+const (
+	blockLen = 64 // Frames mixed at a time, and the shortest fade: 1.3 ms at 48 kHz.
+
+	// Gains have 14 fractional bits. The largest, 4 or 1<<16, times the lowest sample is
+	// -1<<31: the product always fits. While a gain moves it has 8 more bits.
+	gainBits = 14
+	rampBits = 8
+	maxGain  = audio.MaxGain << gainBits
+
+	// Voices add up with 4 fractional bits. One is at most 1<<21 then, so 256 are below 1<<30.
+	accBits   = 4
+	maxVoices = 256
+
+	// The limiter passes levels up to the knee as they are, and bends what is above.
+	knee = 24576
+	room = 32767 - knee
+
+	// Frames of the scratch buffer: two kept from before, and enough for a block at rate 1.
+	scratchLen = blockLen + 4
+	maxFrame   = 4 // Bytes of a stereo frame.
+)
+
+// Config sizes a [Mixer] or a [Player].
+type Config struct {
+	Rate   uint32 // Frames per second of the output.
+	Voices int    // Sounds playing at once, at most 256.
+	Sounds int    // Slots in the table of sounds, at most 65536.
+	Queue  int    // Commands on their way to a Player's mixer: a power of two, at least 8. A Mixer ignores it.
+}
+
+// DefaultConfig returns a configuration for that many voices and sounds, with a queue for a few
+// commands per voice.
+func DefaultConfig(rate uint32, voices, sounds int) Config {
+	queue := 32
+	for queue < 4*voices && queue < 4*maxVoices {
+		queue *= 2
+	}
+	return Config{Rate: rate, Voices: voices, Sounds: sounds, Queue: queue}
+}
+
+// Size returns the bytes that Player.Configure allocates.
+func (cfg Config) Size() int {
+	return cfg.Voices*int(unsafe.Sizeof(voice{})) + cfg.Sounds*int(unsafe.Sizeof(sound{})) +
+		cfg.Queue*int(unsafe.Sizeof(audio.Cmd{}))
+}
+
+func (cfg Config) validate() error {
+	if cfg.Rate < 1000 || cfg.Rate > 768000 || cfg.Voices <= 0 || cfg.Voices > maxVoices || cfg.Sounds <= 0 || cfg.Sounds > 1<<16 {
+		return inductance.ErrConfig
+	}
+	return nil
+}
+
+// sound is a loaded slot. src is nil if it is empty.
+type sound struct {
+	src  audio.Source
+	view []byte // nil if src has none.
+	fmt  audio.Format
+	step uint32 // Source frames per output frame at rate 1, 16.16.
+}
+
+// voice is a sound being played.
+//
+// It reads its source strictly in order. tail holds the last two frames read; pos is how far the
+// output is past the first of them, in frames, 16.16. An output frame lies between the two when
+// pos is below 1. Above, more frames must be read before going on. A new voice starts at 2 past
+// two silent frames, which is the first frame of the sound.
+type voice struct {
+	key      audio.Key
+	sound    audio.SoundID
+	bus      audio.Bus
+	priority uint8
+	active   bool
+	loop     bool
+	stopping bool // Fading out to end. It no longer has a key.
+
+	pos  uint32
+	step uint32
+	next uint32 // Next frame to read. One past the end is the silence that follows a sound.
+	tail [2 * maxFrame]byte
+
+	// Per side: gain before the bus, gain now, its change per frame, and where it is going.
+	pan        [2]int32 // gainBits.
+	gain, move [2]int32 // gainBits+rampBits.
+	goal       [2]int32 // gainBits.
+	ramp       uint32   // Frames until gain is goal.
+}
+
+// Mixer mixes voices into stereo frames. It is the bottom tier: one goroutine at a time, no
+// locks, and nothing allocated after Configure.
+type Mixer struct {
+	cfg     Config
+	voices  []voice
+	sounds  []sound
+	bus     [audio.MaxBuses]int32 // gainBits.
+	stats   audio.Stats
+	acc     [2 * blockLen]int32
+	scratch [scratchLen * maxFrame]byte
+}
+
+// Configure allocates the voices and the table of sounds, or reuses them if their sizes stay, and
+// empties both. It lets go of every source.
+func (m *Mixer) Configure(cfg Config) error {
+	if err := cfg.validate(); err != nil {
+		return err
+	}
+	m.cfg = cfg
+	if len(m.voices) != cfg.Voices {
+		m.voices = make([]voice, cfg.Voices)
+	}
+	if len(m.sounds) != cfg.Sounds {
+		m.sounds = make([]sound, cfg.Sounds)
+	}
+	clear(m.sounds)
+	for i := range m.bus {
+		m.bus[i] = 1 << gainBits
+	}
+	m.Reset()
+	return nil
+}
+
+// Reset ends all voices at once and zeroes the counters. Sounds and bus gains stay.
+func (m *Mixer) Reset() {
+	clear(m.voices)
+	m.stats = audio.Stats{}
+}
+
+// Load puts src in slot id, ending the voices that play what was there. The mixer keeps src, and
+// its view if it has one, until the slot is loaded again or Configure: the caller must not change
+// the samples until then. A nil src empties the slot.
+func (m *Mixer) Load(id audio.SoundID, src audio.Source) error {
+	if int(id) >= len(m.sounds) {
+		return inductance.ErrConfig
+	}
+	var s sound
+	if src != nil {
+		f, view, err := audio.CheckSource(src)
+		if err != nil {
+			return err
+		}
+		step := uint64(f.Rate) << fix.FracBits / uint64(m.cfg.Rate)
+		if step == 0 || step > 256<<fix.FracBits {
+			return inductance.ErrFormat
+		}
+		s = sound{src: src, view: view, fmt: f, step: uint32(step)}
+	}
+	for i := range m.voices {
+		if v := &m.voices[i]; v.active && v.sound == id {
+			v.active = false
+		}
+	}
+	m.sounds[id] = s
+	return nil
+}
+
+// Stats returns the counters since Configure or Reset.
+func (m *Mixer) Stats() audio.Stats {
+	st := m.stats
+	for i := range m.voices {
+		if m.voices[i].active {
+			st.Voices++
+		}
+	}
+	return st
+}
+
+// Apply carries out cmds before the next Mix. Commands that make no sense, such as those naming
+// an empty slot, are ignored.
+func (m *Mixer) Apply(cmds []audio.Cmd) {
+	for i := range cmds {
+		c := &cmds[i]
+		fade := max(uint32(uint64(c.FadeMs)*uint64(m.cfg.Rate)/1000), blockLen)
+		switch c.Op {
+		case audio.OpPlay, audio.OpLoop:
+			m.play(c, fade)
+		case audio.OpSet:
+			p, ok := c.Params.Clamp()
+			if v := m.find(c.Key); v != nil && ok {
+				m.set(v, p, fade)
+			}
+		case audio.OpStop:
+			if v := m.find(c.Key); v != nil {
+				v.stop(fade)
+			}
+		case audio.OpStopAll:
+			for i := range m.voices {
+				if v := &m.voices[i]; v.active && !v.stopping {
+					v.stop(fade)
+				}
+			}
+		case audio.OpBus:
+			if p, ok := (audio.Params{Gain: c.Gain}).Clamp(); ok && c.Bus < audio.MaxBuses {
+				m.bus[c.Bus] = int32(p.Gain * (1 << gainBits))
+				for i := range m.voices {
+					if v := &m.voices[i]; v.active && !v.stopping && v.bus == c.Bus {
+						v.head(m.goal(v), fade)
+					}
+				}
+			}
+		}
+	}
+}
+
+// find returns the voice named k, or nil.
+func (m *Mixer) find(k audio.Key) *voice {
+	if k == 0 {
+		return nil
+	}
+	for i := range m.voices {
+		if v := &m.voices[i]; v.active && v.key == k {
+			return v
+		}
+	}
+	return nil
+}
+
+func (m *Mixer) play(c *audio.Cmd, fade uint32) {
+	loop := c.Op == audio.OpLoop
+	p, ok := c.Params.Clamp()
+	if !ok || c.Bus >= audio.MaxBuses || loop && c.Key == 0 ||
+		int(c.Sound) >= len(m.sounds) || m.sounds[c.Sound].src == nil {
+		return
+	}
+	if v := m.find(c.Key); v != nil {
+		if loop && v.sound == c.Sound {
+			v.loop, v.bus, v.priority = true, c.Bus, c.Priority
+			m.set(v, p, fade)
+			return
+		}
+		v.stop(blockLen)
+	}
+	if loop && p.Gain == 0 {
+		return
+	}
+	if m.sounds[c.Sound].view == nil { // Its only reader changes.
+		for i := range m.voices {
+			if v := &m.voices[i]; v.active && v.sound == c.Sound {
+				v.active = false
+			}
+		}
+	}
+	v := m.take(c.Priority)
+	if v == nil {
+		return
+	}
+	*v = voice{
+		key: c.Key, sound: c.Sound, bus: c.Bus, priority: c.Priority,
+		active: true, loop: loop, pos: 2 << fix.FracBits,
+	}
+	m.set(v, p, fade)
+	if !loop && c.FadeMs == 0 {
+		v.arrive()
+	}
+}
+
+// take returns a voice to play on: a free one, else the one that is missed the least. It returns
+// nil if all outrank the priority.
+func (m *Mixer) take(priority uint8) *voice {
+	var best *voice
+	for i := range m.voices {
+		v := &m.voices[i]
+		if !v.active {
+			return v
+		}
+		if best == nil || v.less(best) {
+			best = v
+		}
+	}
+	if !best.stopping {
+		if best.priority > priority {
+			m.stats.Refused++
+			return nil
+		}
+		m.stats.Stolen++
+	}
+	return best
+}
+
+// less reports whether v is missed less than w: if it is ending anyway, then by priority, then
+// by loudness.
+func (v *voice) less(w *voice) bool {
+	if v.stopping != w.stopping {
+		return v.stopping
+	}
+	if v.priority != w.priority {
+		return v.priority < w.priority
+	}
+	return v.goal[0]+v.goal[1] < w.goal[0]+w.goal[1]
+}
+
+// set gives v the params p, reached in fade frames.
+func (m *Mixer) set(v *voice, p audio.Params, fade uint32) {
+	s := &m.sounds[v.sound]
+	v.step = max(uint32(uint64(s.step)*uint64(p.Rate*(1<<fix.FracBits))>>fix.FracBits), 1)
+	g := int64(p.Gain * (1 << gainBits))
+	// From 0 on the left to a quarter turn on the right.
+	left, right := fix.One, fix.One
+	turn := fix.Angle((p.Pan + 1) / 2 * float32(fix.Deg90))
+	if s.fmt.Channels == 1 {
+		left, right = turn.Cos(), turn.Sin()
+	} else if p.Pan > 0 {
+		left = fix.Angle(p.Pan * float32(fix.Deg90)).Cos()
+	} else {
+		right = fix.Angle((p.Pan + 1) * float32(fix.Deg90)).Sin()
+	}
+	v.pan = [2]int32{int32(g * int64(left) >> fix.FracBits), int32(g * int64(right) >> fix.FracBits)}
+	v.head(m.goal(v), fade)
+}
+
+// goal returns the gains v should have on its bus.
+func (m *Mixer) goal(v *voice) (g [2]int32) {
+	for i := range g {
+		g[i] = int32(min(int64(v.pan[i])*int64(m.bus[v.bus])>>gainBits, maxGain))
+	}
+	return g
+}
+
+// head starts moving the gains of v toward goal, to arrive in fade frames. If they are already
+// on their way there, it changes nothing.
+func (v *voice) head(goal [2]int32, fade uint32) {
+	if goal == v.goal {
+		return
+	}
+	v.goal, v.ramp = goal, fade
+	for i := range goal {
+		v.move[i] = (goal[i]<<rampBits - v.gain[i]) / int32(fade)
+	}
+}
+
+// arrive ends the ramp of v.
+func (v *voice) arrive() {
+	v.ramp, v.move = 0, [2]int32{}
+	v.gain = [2]int32{v.goal[0] << rampBits, v.goal[1] << rampBits}
+}
+
+// stop fades v out. Its key is free at once.
+func (v *voice) stop(fade uint32) {
+	v.key, v.stopping = 0, true
+	if v.gain == [2]int32{} {
+		v.active = false
+		return
+	}
+	v.goal = [2]int32{1, 1} // Not where it is going, so that head acts.
+	v.head([2]int32{}, fade)
+}
+
+// Mix fills dst with the next frames.
+func (m *Mixer) Mix(dst []audio.Frame) {
+	for len(dst) > 0 {
+		n := min(len(dst), blockLen)
+		acc := m.acc[:2*n]
+		clear(acc)
+		for i := range m.voices {
+			if v := &m.voices[i]; v.active {
+				m.voice(v, acc)
+			}
+		}
+		for i := range dst[:n] {
+			l, r := acc[2*i]>>accBits, acc[2*i+1]>>accBits
+			if uint32(l+knee) > 2*knee || uint32(r+knee) > 2*knee {
+				l, r = limit(l), limit(r)
+				m.stats.Clipped++
+			}
+			dst[i] = audio.NewFrame(int16(l), int16(r))
+		}
+		dst = dst[n:]
+	}
+}
+
+// limit bends levels above the knee so that they approach full scale and never pass it.
+func limit(x int32) int32 {
+	switch {
+	case x > knee:
+		return knee + room - room*room/(x-knee+room)
+	case x < -knee:
+		return -knee - room + room*room/(-x-knee+room)
+	}
+	return x
+}
+
+// voice adds v to acc, which holds both sides of each frame in turn.
+func (m *Mixer) voice(v *voice, acc []int32) {
+	s := &m.sounds[v.sound]
+	size := uint32(s.fmt.FrameSize())
+	// Every turn mixes a frame, or reads one because pos is 1 or more, or returns. pos is at most
+	// a step past the tail, so the frames read are at most those of the block's steps and 2.
+	for len(acc) > 0 {
+		n := uint32(len(acc) / 2)
+		if v.ramp > 0 {
+			n = min(n, v.ramp)
+		}
+		// Frames to read so that the last of n lies between two that we have.
+		need := uint32((uint64(v.pos) + uint64(n-1)*uint64(v.step)) >> fix.FracBits)
+
+		// w is the tail and what is read after it.
+		var w []byte
+		var got uint32
+		left := s.fmt.Frames - min(v.next, s.fmt.Frames)
+		switch {
+		case need == 0:
+			w = v.tail[:]
+		case left == 0: // One silent frame ends a sound.
+			if v.next > s.fmt.Frames {
+				if v.pos >= 1<<fix.FracBits {
+					v.active = false
+					return
+				}
+				w = v.tail[:]
+				break
+			}
+			copy(m.scratch[:], v.tail[:2*size])
+			clear(m.scratch[2*size : 3*size])
+			w, got = m.scratch[:], 1
+			v.next++
+		case s.view != nil && v.next >= 2 && need <= left && need < 1<<15:
+			// The tail lies in the view, right before next. The bound
+			// keeps positions in w within 16.16.
+			w, got = s.view[(v.next-2)*size:], need
+			v.next += need
+		default:
+			copy(m.scratch[:], v.tail[:2*size])
+			want := min(need, left, scratchLen-2)
+			buf := m.scratch[2*size : (2+want)*size]
+			if s.view != nil {
+				copy(buf, s.view[v.next*size:])
+				got = want
+			} else {
+				k, err := s.src.ReadPCM(buf, v.next)
+				if err != nil {
+					m.stats.Starved++
+					v.active = false
+					return
+				}
+				got = min(uint32(max(k, 0))/size, want)
+				if got == 0 {
+					m.stats.Starved++
+					return
+				}
+			}
+			w = m.scratch[:]
+			v.next += got
+		}
+		if v.loop && v.next == s.fmt.Frames {
+			v.next = 0
+		}
+
+		// Output frames that lie within w.
+		if got < need {
+			n = 0
+			if end := (got + 1) << fix.FracBits; v.pos < end {
+				n = (end-1-v.pos)/v.step + 1
+			}
+		}
+		if n > 0 {
+			if v.gain != [2]int32{} || v.ramp > 0 {
+				if size == 2 {
+					mixMono(acc[:2*n], w, v.pos, v.step, v.gain, v.move)
+				} else {
+					mixStereo(acc[:2*n], w, v.pos, v.step, v.gain, v.move)
+				}
+			}
+			acc = acc[2*n:]
+			if v.ramp > 0 {
+				if v.ramp -= n; v.ramp == 0 {
+					v.arrive()
+					if v.stopping {
+						v.active = false
+						return
+					}
+				} else {
+					v.gain[0] += v.move[0] * int32(n)
+					v.gain[1] += v.move[1] * int32(n)
+				}
+			}
+		}
+		if got > 0 {
+			copy(v.tail[:2*size], w[got*size:])
+		}
+		v.pos = uint32(uint64(v.pos) + uint64(n)*uint64(v.step) - uint64(got)<<fix.FracBits)
+	}
+}
+
+// mixMono adds a mono sound to acc. pos is where in w the first frame lies.
+func mixMono(acc []int32, w []byte, pos, step uint32, gain, move [2]int32) {
+	gl, gr := gain[0], gain[1]
+	for i := 0; i+1 < len(acc); i += 2 {
+		pair := binary.LittleEndian.Uint32(w[pos>>fix.FracBits*2:])
+		a, b := int32(int16(pair)), int32(pair)>>16
+		x := a + (b-a)*int32(pos&(1<<fix.FracBits-1)>>1)>>15
+		acc[i] += x * (gl >> rampBits) >> (gainBits - accBits)
+		acc[i+1] += x * (gr >> rampBits) >> (gainBits - accBits)
+		gl += move[0]
+		gr += move[1]
+		pos += step
+	}
+}
+
+// mixStereo adds a stereo sound to acc. pos is where in w the first frame lies.
+func mixStereo(acc []int32, w []byte, pos, step uint32, gain, move [2]int32) {
+	gl, gr := gain[0], gain[1]
+	for i := 0; i+1 < len(acc); i += 2 {
+		at := w[pos>>fix.FracBits*4:]
+		p, q := binary.LittleEndian.Uint32(at), binary.LittleEndian.Uint32(at[4:])
+		f := int32(pos & (1<<fix.FracBits - 1) >> 1)
+		a, b := int32(int16(p)), int32(int16(q))
+		c, d := int32(p)>>16, int32(q)>>16
+		acc[i] += (a + (b-a)*f>>15) * (gl >> rampBits) >> (gainBits - accBits)
+		acc[i+1] += (c + (d-c)*f>>15) * (gr >> rampBits) >> (gainBits - accBits)
+		gl += move[0]
+		gr += move[1]
+		pos += step
+	}
+}

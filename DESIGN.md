@@ -68,10 +68,10 @@ The engine is split the way kui is (section 15):
 |---|---|---|---|
 | Leaf packages (`fix`, `rng`, `render/raster`) | One number family or algorithm over caller-owned memory, with no engine types | Never | Standard library |
 | Root package | Vocabulary only: handles, commands, events, the draw list, HAL and runtime interfaces, the error enum | Never | Standard library, leaf packages, geometry |
-| Heapless implementations (a `*2go`-style package; `lockstep`, `arena`, `grid`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
+| Heapless implementations (a `*2go`-style package; `lockstep`, `arena`, `grid`, `audio/mix`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
 | Runtime packages | The full engine: sim, view, renderer front end, scheduler | Never after `Configure` | Root, heapless tier |
 | Tools (`lockstep/audit`, `lockstep/locksteptest`) | What reads sim state by its type: layout checks, diffs, log replay, test twins | Freely; they use reflection | Any tier above |
-| `bindings` module (separate `go.mod`) | Adapters to third parties: wgpu-native, browser WebGPU, GLFW, DOM, TinyGo display and input drivers | As the third party does | Root, the third party |
+| `bindings` module (separate `go.mod`) | Adapters to third parties: wgpu-native, browser WebGPU, GLFW, DOM, oto, Web Audio, TinyGo display and input drivers | As the third party does | Root, the third party |
 
 Rules:
 
@@ -205,6 +205,55 @@ Rules:
   (they can change sim state) and unsynced ones (purely visual), and only the unsynced ones run on
   worker threads (`Recoil: rts/Sim/Projectiles/ProjectileHandler.h`). Decide which side each thing is
   on when it is designed.
+
+### 5.1 Sound
+
+**Rule: sound is view. A frame's commands go in a flat list to a player, and nobody waits.** Package
+`audio` is to sound what `render` is to drawing: the vocabulary that games and backends share.
+
+```
+game view ── audio.List ──Submit──▶ audio.Player
+                                    ├─ soundweb.Player: Web Audio nodes, the browser mixes
+                                    └─ mix.Player: queue, then mix.Mixer
+                                          └─ mix.Output: soundoto (desktop and browsers); I2S later
+audio.Source (samples) ──Load──▶ audio.Player
+```
+
+- **Commands are data, in batches.** `audio.Cmd` is 24 bytes without pointers: play, loop, set, stop,
+  bus gain. A frame costs a player two interface calls, however many sounds it has.
+- **The game names voices.** A command reaches a playing sound by a `Key` the game chose, so nothing
+  has to come back from the audio thread. Loops are immediate mode: say every frame what should be
+  heard, and a loop that lost its voice comes back by itself.
+- **The audio thread never waits for the game, nor the game for it.** Between them is a lock-free
+  queue with one writer and one reader. A full queue takes part of a batch and `List.Flush` keeps
+  the rest; a full list drops and counts.
+- **Voices are fixed, and priority decides.** When they run out, one that is fading out gives way,
+  then the lowest priority, then the quietest. If all outrank the new sound it is refused. Both are
+  counted in `Stats`. Recoil picks among its fixed sources by priority too
+  (`Recoil: rts/System/Sound/OpenAL/AudioChannel.cpp`).
+- **Samples are a `Source`**, as a certificate chain is an interface in lcrypto: copying out always
+  works, and a view only if they are addressable. `Clip` is memory or flash; `Stream` reads ahead
+  from an `io.ReaderAt` when the host polls it. Compressed formats will be sources as well. A
+  source is read in order, without blocking.
+- **Integers per sample.** Commands carry floats, as all of the view does; the Go mixer converts
+  them once per command and mixes in integers, for processors without an FPU.
+- **Nothing clicks.** Every change of gain is a ramp of at least 64 frames, and the sum goes
+  through a limiter that bends and never wraps. Only a voice cut to make room stops at once.
+- **Every buffer has one owner, and loans end at known calls.** Whoever makes a buffer owns it:
+
+  | Memory | Owner | Lent to | Until |
+  |---|---|---|---|
+  | Command buffer | Game | `List` | `List.Reset` replaces it. `Submit` copies |
+  | `Source` and its samples | Game | Player, by `Load` | The slot is loaded again, or `Configure`. `soundweb` lets go once it has copied them |
+  | Ring and `io.ReaderAt` of a stream | Game | `Stream` | It is configured again |
+  | Voices, sound table, queue | `mix.Player` | Nobody | `Configure` reuses them if their sizes stay |
+  | Mix and scratch buffers | `mix.Mixer`, as arrays inside it | Nobody | It goes |
+  | Frames on their way to the device | The output | `ReadFrames`, for the call | The call returns |
+
+  The audio thread reads samples without locks. That is safe because sounds are loaded only while
+  stopped, and an output that has returned from `Stop` reads no more.
+- **Players may sound a little different.** Sound is not deterministic across backends, and the sim
+  neither knows nor waits for what is heard.
 
 ## 6. Determinism
 
@@ -1053,6 +1102,7 @@ The working style follows Casey Muratori's.
 | GPU | WebGPU through wgpu-native | Browser WebGPU | None: software backend |
 | Workers | Configured pool | The caller only (wasm is single-threaded) | The caller only |
 | Floats | Hardware | Hardware | May be soft-float: sim never uses them |
+| Sound | Go mixer through oto | Browser's mixer, or the Go one | Go mixer; the I2S output is not written yet |
 | Input | GLFW through kui bindings | DOM through kui bindings | TinyGo drivers writing kui events |
 | Scripts | Compiled Go; interpreting runtimes in development | Compiled Go, WASM | Compiled Go, small VM |
 | Memory | GBs | Hundreds of MB | 256 KiB to a few MiB |
@@ -1442,6 +1492,31 @@ revisit it. Changing one follows section 1 like any other change and updates its
 - **The `bindings` module replaces the engine with `../`.** The repository is not published, so
   `bindings/go.mod` requires the engine at the zero pseudo-version and replaces it with the parent
   directory. *Revisit when* the engine is published: require a real version and drop the replace.
+- **Go mixer: linear interpolation in blocks of 64 frames.** Q14 gains up to 4, 16.16 steps, 4 extra
+  bits in the sum, so 256 voices fit 32 bits. Levels above 75% of full scale are bent by the limiter.
+  - *Cost.* About 3 ns per voice and frame on an i5-12400F shared with a desktop session (2.6–3.2
+    mono, 3.3–5.1 stereo, 2.7–4.8 mono from a source without a view): 48 voices at 48 kHz take
+    0.7% of a core. The sound example's mixer with 12 voices is 2520 bytes. On the pico, a program
+    that plays 8 voices has 8.2 KB more flash than one that does not, and a `Player` is 960 bytes
+    of RAM besides what `Config.Size` says. It is built, not yet run on hardware, so its speed is
+    unknown.
+  - *Every source goes through one path*: a block's frames are read, then mixed. A source with a
+    view skips the copy.
+
+  *Revisit when* high rates alias audibly, or mixing shows in a microcontroller's profile.
+- **oto is an output, not the interface.** One oto player reads the mixer. oto's own interface
+  has one `io.Reader` per sound, and its mixer uses maps, goroutines and condition variables. On
+  Linux with PulseAudio the adapter allocates about 2 small objects per read, 188 a second (3 KB),
+  all inside oto and its driver. oto has one context per process, so `Stop` suspends it. *Revisit
+  when* that garbage shows, or the two 30 ms buffers are heard as delay.
+- **The browser mixes by default.** `soundweb` keeps mixing off the page's one thread, so a slow
+  frame is not heard. It costs a second implementation of the voice rules (490 lines), a float copy
+  of every sound, streams included, and about ten JavaScript calls per sound started. The Go mixer runs
+  there through `soundoto`, with 80 ms buffers. *Revisit when* the players' differences bother.
+- **No I2S output yet.** `audio.Frame` is the word `machine.I2S.WriteStereo` takes on ESP32.
+  Two things are missing: that call blocks and cannot say how much room is left, and
+  `piolib.I2S` on the RP2040 feeds its FIFO without DMA, so sound would break up while a frame
+  renders. *Revisit when* a microcontroller game wants sound.
 - **Script coroutines on microcontrollers.** The compiled-Go coroutine runtime (section 13.3)
   relies on `iter.Pull`, not yet verified under TinyGo. *Revisit* before a microcontroller game
   uses coroutine scripts.

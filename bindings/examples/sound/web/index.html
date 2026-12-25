@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>inductance: sound</title>
+</head>
+<body>
+<p>Click to hear it. Sound is <b id="state">loading</b>.</p>
+<p>Mixed by <a href="?mixer=browser">the browser</a> or <a href="?mixer=go">the Go mixer</a>.</p>
+<script src="wasm_exec.js"></script>
+<script>
+	const go = new Go();
+	WebAssembly.instantiateStreaming(fetch("main.wasm"), go.importObject).then(r => go.run(r.instance));
+</script>
+</body>
+</html>

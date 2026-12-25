@@ -15,6 +15,7 @@ const (
 	ErrFormat         // malformed bytes
 	ErrVersion        // other format or game version
 	ErrChecksum       // checksum mismatch
+	ErrBusy           // in use
 )
 
 func (e Error) Error() string { return e.String() }
