@@ -68,7 +68,7 @@ The engine is split the way kui is (section 15):
 |---|---|---|---|
 | Leaf packages (`fix`, `rng`, `render/raster`) | One number family or algorithm over caller-owned memory, with no engine types | Never | Standard library |
 | Root package | Vocabulary only: handles, commands, events, the draw list, HAL and runtime interfaces, the error enum | Never | Standard library, leaf packages, geometry |
-| Heapless implementations (a `*2go`-style package; `lockstep`, `arena`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
+| Heapless implementations (a `*2go`-style package; `lockstep`, `arena`, `grid`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
 | Runtime packages | The full engine: sim, view, renderer front end, scheduler | Never after `Configure` | Root, heapless tier |
 | Tools (`lockstep/audit`, `lockstep/locksteptest`) | What reads sim state by its type: layout checks, diffs, log replay, test twins | Freely; they use reflection | Any tier above |
 | `bindings` module (separate `go.mod`) | Adapters to third parties: wgpu-native, browser WebGPU, GLFW, DOM, TinyGo display and input drivers | As the third party does | Root, the third party |
@@ -501,6 +501,21 @@ for pathfinding damage tracking (`Recoil: rts/Sim/Misc/GlobalConstants.h`, `Quad
   endpoints and movement class share one search (`QTPFS` shared paths).
 - **Trees only for sparse hierarchical data.** Recoil's quadtree pathfinder uses a tree because
   regions of equal cost are large and few. Containment and attachment use the LAOT.
+- **Grid queries read data, not callbacks.** What blocks whom is a table: a height per kind of
+  cell for each class of query, and gates that read bytes of the sim state in place. A query
+  visits a cell in a few nanoseconds. The compiler does not inline a generic or interface call
+  inside a loop that is not itself inlined. Go's calling convention also leaves every register to
+  the caller, so a call per cell saves and restores the loop's whole state. The hot loop therefore
+  reads the cell bytes itself.
+- **One rectangle is the unit; worlds compose it.** The loops over cells work on one rectangle and
+  treat what lies outside it as someone else's. A fixed map is one rectangle whose edge is a wall. A
+  streamed world is many: a query runs the same loop in one chunk, crosses into the next, and goes
+  on, paying a lookup per chunk crossed, never per cell. A position in a streamed world is a chunk
+  plus a point inside it, because one fixed-point number spans too little.
+- **Bodies are open, cells half open.** A body's side that lies on a cell boundary does not reach
+  into the cell beyond it. A body may then stand flush with a wall, and one cell wide fits a
+  corridor one cell wide. A mirrored map also gives mirrored answers, the grid's share of section
+  7's mirror symmetry. A body of no width has the cell of its point.
 
 ## 12. Parallelism
 
@@ -1370,6 +1385,52 @@ revisit it. Changing one follows section 1 like any other change and updates its
   It would catch accidents and careless edits. It would not catch a deliberate edit, because the
   editor can recompute the hash. *Revisit when* logs are signed: sign that running hash at each
   sum, so that a signature covers every byte before it.
+- **Grid rules: heights in `fix.Q`, four gates.** `Full` is `fix.Max`, a wall to every body and ray;
+  a lower height stops every body and the rays passing below it. A `Rule` is 8 B, so zombies' 15
+  kinds and 2 classes take 240 B. Four gates cover zombies' two, doors and planks. Streamed worlds
+  keep kinds in chunk state, because each chunk would number its own doors. *Revisit when* a game
+  needs a fifth gate, or a cost per cell rather than a height.
+- **`Slide` keeps the old coordinate on a blocked axis**, as zombies does. It does not move flush
+  to the wall: the body stops short by less than one tick's move. It clamps each axis's move under
+  a cell, so no move passes over one. *Revisit when* a game shows the gap, or moves faster than a
+  cell a tick: move flush, or sweep.
+- **The walker is exact for every direction.** Zombies treats a direction below 1/256 on an axis
+  as no movement along it. A ray at 0.2° then stays in its row for 1000 cells. `Walker` instead
+  holds a distance it cannot reach at 2^30, past any ray's limit, so it is exact for every nonzero
+  direction and never overflows. That costs one `min` per axis at `Start`. It keeps fix's rounding
+  to nearest.
+- **`march` steps a copied `Walker` with `Next`.** Against the same loop on locals, measured on the
+  i5-12400F in alternating blocks, it costs 1 to 4% more. That is within the 10% the plan allowed,
+  so the step logic exists once. It reads cells inline: `(*Cells).top` costs 110 against the
+  inliner's budget of 80, and calling it per cell cost 26 to 32% in zombies' own loop.
+  - `Query.Ray` runs at 1.04 to 1.07 times zombies' ray when that ray makes one call per cell.
+    Zombies makes two, `solid` and `top`, so the engine's ray is the faster.
+  - A loop written as one function with the cell read inline runs 1.55 times faster than
+    `Query.Ray`. A quarter of that gap is `Start`'s stores, and the rest is the call into `march`
+    and the registers it spills.
+  - A branchless step was 7 to 11% slower.
+
+  *Revisit when* rays show in a profile: a flat cell index, with steps counted per axis and no
+  `x, y`, would shed live values from the loop.
+- **Crossing a chunk costs about 110 ns at the slow clock (about 20 ns at full clock).** Rays over
+  strips 8 cells wide, crossing 0.84 strips each, took 16 to 19% longer than over one grid: a call
+  into `march` and a copy of the walker per crossing. Over chunks 32 wide, a ray crosses a quarter
+  as often, for about 5%. *Revisit when* the chunk tier is built: measure it there.
+- **No batch queries, but `Walker.Restart`.** Batches of rays from one point, of sights from one
+  point, and of slides of one body gained 0 to 2% over calling the single query in a loop. Each
+  item's work is its own cells, with nothing shared to hoist, so they were removed. `Restart`
+  places a walker on a parallel line and keeps its distances per cell. That takes 0.47 of
+  `Start`'s time, and `Walk` uses it for the rays across a wide body. A round body costs 2% more
+  than a box at a third of a cell and 21% more at three cells, in `Fits` and in `Slide`.
+  *Revisit when* SIMD is in reach. Go 1.26's `simd/archsimd` has no gather, so packets of rays
+  wait. A batch would then return as `Rays(dist []fix.Q, from, dir []fix.Vec2, h, slope, limit
+  fix.Q)`. SIMD fits whole rows of cells, which suits flow fields and per-class planes resolved
+  from kinds by byte table lookup.
+- **`Walk` is the cheap test, as zombies' is.** It casts rays less than a cell apart, a unit inside
+  the body's sides, and requires a fit at the end. It does not test the cell a ray starts in: a
+  box moving diagonally starts its outer rays past its corners, and testing those cells refused
+  paths that moved away from a wall. Moves under a quarter of a cell need only the fit at the end.
+  *Revisit when* monsters catch on corners that `Walk` passed: sweep the body exactly.
 - **Desktop present path: a GL 3.3 core blit.** `presentgl` uploads the image into a texture with
   `TexSubImage2D` and blits it with `BlitFramebuffer`, nearest filtering, flipping y. That is one
   copy of 4 B per pixel per frame, from the CPU to the driver. *Revisit when* the WebGPU surface
