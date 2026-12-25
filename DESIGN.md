@@ -388,7 +388,7 @@ Rules:
 
 - **Handles, not pointers.** A handle is a slot index plus a generation; a stale handle resolves to
   the null sink and reads as empty (intrusive's contract). kui's `Handle` (24-bit index, 8-bit
-  generation) follows the same idea. Ours is `intrusive.Handle`: two `uint32`s, plain, so it is
+  generation) follows the same idea. Ours is `intrusive.Ref`: two `uint32`s, plain, so it is
   stored in state, sent in commands and saved, and it names the same thing in every byte copy of
   the arena.
 - **Store handles in data; resolve them to refs when walking.** Never store an `LAOTRef` or any
@@ -1319,7 +1319,7 @@ revisit it. Changing one follows section 1 like any other change and updates its
 
   Findings add 15 B each: an aimbot and a wallhack flagged 15.5k times make it 1.46 MB.
   *Revisit when* logs show in storage or bandwidth: code each input against the previous tick's.
-- **intrusive is used through `go.work`.** Its edits (`Attach`, `Handle`, `Full`, bounded loops)
+- **intrusive is used through `go.work`.** Its edits (`Attach`, `Ref`, `Full`, bounded loops)
   are in `./local/intrusive`, not yet pushed. `go.mod` requires the published version (614739d),
   which lacks them, so `GOWORK=off` builds of `arena` and the toy fail. *Revisit when* the edits
   are pushed: bump `go.mod` before the engine's commit, as a fresh clone has no `go.work`.

@@ -109,15 +109,15 @@ func arenaKept(next *World, l *intrusive.LAOT[Target, Kind], m *arena.List, f *l
 		f.Report(0, int32(l.Full()), int32(m.Full()))
 	}
 	for pos, h := range m.All() {
-		if c := l.Resolve(h); !c.IsValid() || c.Value().Slot != uint32(pos) {
+		if c := l.AtRef(h); !c.IsValid() || c.Value().Slot != uint32(pos) {
 			f.Report(1, int32(pos), int32(c.Value().Slot))
 		}
 	}
 	for j := range next.Things {
-		ref := l.Ref(uint32(j))
+		ref := l.At(uint32(j))
 		switch next.Things[j].Kind() {
 		case Cluster:
-			if m.Index(ref.Handle()) < 0 {
+			if m.Index(ref.Ref()) < 0 {
 				f.Report(2, int32(j), 0)
 			}
 		case Shard:

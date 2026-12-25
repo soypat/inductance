@@ -59,7 +59,7 @@ func TestArena(t *testing.T) {
 				t.Fatalf("seed %d tick %d: %v", seed, s.Tick, err)
 			}
 			for _, h := range s.Dead[:s.Dying.Len] {
-				switch d := s.Targets().Resolve(h); {
+				switch d := s.Targets().AtRef(h); {
 				case d.Kind() == toy.Shard:
 					shards++
 				case d.HasChildren():
@@ -78,14 +78,14 @@ func TestDeadAreNoTargets(t *testing.T) {
 	s := toy.New(1)
 	l := s.Targets()
 	l.Clear()
-	s.Moving, s.Movers = arena.Header{}, [toy.Clusters]intrusive.Handle{}
+	s.Moving, s.Movers = arena.Header{}, [toy.Clusters]intrusive.Ref{}
 	var m arena.List
 	m.Attach(&s.Moving, s.Movers[:])
-	place := func(x, y fix.Q) intrusive.Handle {
+	place := func(x, y fix.Q) intrusive.Ref {
 		c := l.New(toy.Cluster)
-		pos, _ := m.Add(c.Handle())
+		pos, _ := m.Add(c.Ref())
 		c.Set(toy.Target{Pos: fix.Vec2{X: x, Y: y}, Slot: uint32(pos)})
-		return c.Handle()
+		return c.Ref()
 	}
 	half := func(n int) fix.Q { return fix.Int(n) + fix.Half }
 	a := place(half(2), half(0)) // Two east of player 0, the nearest.
@@ -96,8 +96,8 @@ func TestDeadAreNoTargets(t *testing.T) {
 	in := toy.Input{{Aim: east, Buttons: toy.BtnFire}}
 	s.Step(&in)
 	noise := rng.New(1)
-	if s.Players[0].Score != 1 || !l.Resolve(a).IsValid() {
-		t.Fatalf("the shot east scored %d, and the target it killed is gone: %v", s.Players[0].Score, !l.Resolve(a).IsValid())
+	if s.Players[0].Score != 1 || !l.AtRef(a).IsValid() {
+		t.Fatalf("the shot east scored %d, and the target it killed is gone: %v", s.Players[0].Score, !l.AtRef(a).IsValid())
 	}
 	if aim := toy.Think(s, 0, toy.Aimbot, &noise).Aim; aim != north {
 		t.Errorf("the aimbot aims at %d after killing the target east, want %d, north", aim, north)

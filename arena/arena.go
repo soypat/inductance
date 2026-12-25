@@ -23,12 +23,12 @@ type Header struct {
 // removes those it meets.
 type List struct {
 	h     *Header
-	items []intrusive.Handle
+	items []intrusive.Ref
 }
 
 // Attach makes l a view of h and items. It returns ErrConfig if either is missing, and
 // ErrFormat if h holds more handles than items.
-func (l *List) Attach(h *Header, items []intrusive.Handle) error {
+func (l *List) Attach(h *Header, items []intrusive.Ref) error {
 	if h == nil || len(items) == 0 {
 		return inductance.ErrConfig
 	}
@@ -52,10 +52,10 @@ func (l *List) Cap() int { return len(l.items) }
 func (l *List) Full() int { return int(l.h.Full) }
 
 // All returns the handles l holds, in list order. It aliases the list.
-func (l *List) All() []intrusive.Handle { return l.items[:l.n()] }
+func (l *List) All() []intrusive.Ref { return l.items[:l.n()] }
 
 // Add appends x and returns its position. If l is full it returns false and counts it.
-func (l *List) Add(x intrusive.Handle) (pos int, ok bool) {
+func (l *List) Add(x intrusive.Ref) (pos int, ok bool) {
 	n := l.n()
 	if n == len(l.items) {
 		l.h.Full++
@@ -67,9 +67,9 @@ func (l *List) Add(x intrusive.Handle) (pos int, ok bool) {
 }
 
 // Remove takes out the handle at pos, moving the last handle into its place, and returns the
-// moved handle, whose position is now pos; or the zero Handle if pos held the last one. A pos
+// moved handle, whose position is now pos; or the zero Ref if pos held the last one. A pos
 // outside the list panics.
-func (l *List) Remove(pos int) (moved intrusive.Handle) {
+func (l *List) Remove(pos int) (moved intrusive.Ref) {
 	last := l.n() - 1
 	if uint(pos) > uint(last) {
 		panic("arena: remove outside the list")
@@ -78,13 +78,13 @@ func (l *List) Remove(pos int) (moved intrusive.Handle) {
 		moved = l.items[last]
 		l.items[pos] = moved
 	}
-	l.items[last] = intrusive.Handle{}
+	l.items[last] = intrusive.Ref{}
 	l.h.Len = uint32(last)
 	return moved
 }
 
 // Index returns the position of x in l, or -1. It is a linear search.
-func (l *List) Index(x intrusive.Handle) int {
+func (l *List) Index(x intrusive.Ref) int {
 	for i, h := range l.All() {
 		if h == x {
 			return i
@@ -105,9 +105,9 @@ type Graveyard[T any, K comparable] struct {
 }
 
 // Attach makes g a view of h and items, for the things of laot. It keeps a copy of the view
-// laot, which shares laot's memory: attach g again after laot is reset or attached elsewhere.
+// laot, which shares laot's memory: attach g again after laot is allocated or attached elsewhere.
 // It returns ErrConfig unless items can hold every thing of laot.
-func (g *Graveyard[T, K]) Attach(laot *intrusive.LAOT[T, K], h *Header, items []intrusive.Handle) error {
+func (g *Graveyard[T, K]) Attach(laot *intrusive.LAOT[T, K], h *Header, items []intrusive.Ref) error {
 	if laot == nil || len(items) < laot.Cap() {
 		return inductance.ErrConfig
 	}
@@ -120,8 +120,8 @@ func (g *Graveyard[T, K]) Attach(laot *intrusive.LAOT[T, K], h *Header, items []
 
 // Kill marks the thing h names to be freed, with its subtree, at the next Flush. It returns
 // false, and marks nothing, if h is stale or the thing or one of its ancestors is dying.
-func (g *Graveyard[T, K]) Kill(h intrusive.Handle) bool {
-	if !g.laot.Resolve(h).IsValid() || g.Dying(h) {
+func (g *Graveyard[T, K]) Kill(h intrusive.Ref) bool {
+	if !g.laot.AtRef(h).IsValid() || g.Dying(h) {
 		return false
 	}
 	_, ok := g.list.Add(h)
@@ -130,15 +130,15 @@ func (g *Graveyard[T, K]) Kill(h intrusive.Handle) bool {
 
 // Dying reports whether the thing h names, or one of its ancestors, was killed since the last
 // Flush.
-func (g *Graveyard[T, K]) Dying(h intrusive.Handle) bool {
+func (g *Graveyard[T, K]) Dying(h intrusive.Ref) bool {
 	dead := g.list.All()
 	if len(dead) == 0 {
 		return false
 	}
-	ref := g.laot.Resolve(h)
+	ref := g.laot.AtRef(h)
 	for range g.laot.Cap() { // Proven: an ancestor chain visits each thing once, then ends.
-		h := ref.Handle()
-		if h == (intrusive.Handle{}) {
+		h := ref.Ref()
+		if h == (intrusive.Ref{}) {
 			return false
 		}
 		for _, d := range dead {
@@ -159,7 +159,7 @@ func (g *Graveyard[T, K]) Len() int { return g.list.Len() }
 func (g *Graveyard[T, K]) Flush() {
 	dead := g.list.All()
 	for _, h := range dead {
-		g.laot.Resolve(h).Delete() // Stale if an ancestor went first: Delete does nothing.
+		g.laot.AtRef(h).Delete() // Stale if an ancestor went first: Delete does nothing.
 	}
 	clear(dead)
 	g.list.h.Len = 0

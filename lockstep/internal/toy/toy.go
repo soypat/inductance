@@ -76,9 +76,9 @@ type World struct {
 	Arena   intrusive.Header
 	Things  [Things + 1]intrusive.Thing[Target, Kind] // The targets, and the null sink.
 	Dying   arena.Header
-	Dead    [Things]intrusive.Handle // Killed this tick, freed at the start of the next.
+	Dead    [Things]intrusive.Ref // Killed this tick, freed at the start of the next.
 	Moving  arena.Header
-	Movers  [Clusters]intrusive.Handle // The clusters, which drift.
+	Movers  [Clusters]intrusive.Ref // The clusters, which drift.
 }
 
 // walls are the wall cells, x then y.
@@ -123,7 +123,7 @@ func (v *View) Target(j int) (pos fix.Vec2, ok bool) {
 	if v.w.Dying.Len == 0 {
 		return t.V.Pos, true // Nothing was killed this tick.
 	}
-	return t.V.Pos, !v.grave.Dying(v.things.Ref(uint32(j)).Handle())
+	return t.V.Pos, !v.grave.Dying(v.things.At(uint32(j)).Ref())
 }
 
 // Sim advances a World; it implements lockstep.Machine. It attaches its View to the World again
@@ -202,11 +202,11 @@ func (w *World) Visible(a, b fix.Vec2) bool {
 }
 
 // hit returns the nearest target that a shot of p meets, or the zero handle.
-func (s *Sim) hit(p *Player) intrusive.Handle {
+func (s *Sim) hit(p *Player) intrusive.Ref {
 	w := &s.World
 	dir := fix.Polar(p.Aim, fix.One)
 	var (
-		best intrusive.Handle
+		best intrusive.Ref
 		near fix.Q
 	)
 	for j := range w.Things {
@@ -219,8 +219,8 @@ func (s *Sim) hit(p *Player) intrusive.Handle {
 		if along <= 0 || rel.Cross(dir).Q().Abs() >= Radius || !w.Visible(p.Pos, pos) {
 			continue
 		}
-		if best == (intrusive.Handle{}) || along < near {
-			best, near = s.things.Ref(uint32(j)).Handle(), along
+		if best == (intrusive.Ref{}) || along < near {
+			best, near = s.things.At(uint32(j)).Ref(), along
 		}
 	}
 	return best
@@ -229,10 +229,10 @@ func (s *Sim) hit(p *Player) intrusive.Handle {
 // sweep drifts each cluster with its shards, and drops from Movers the clusters freed since.
 func (s *Sim) sweep() {
 	for i := 0; i < s.movers.Len(); { // Counted: each step moves i up or shortens the list.
-		c := s.things.Resolve(s.movers.All()[i])
+		c := s.things.AtRef(s.movers.All()[i])
 		if !c.IsValid() {
-			if moved := s.movers.Remove(i); moved != (intrusive.Handle{}) {
-				s.things.Resolve(moved).Value().Slot = uint32(i)
+			if moved := s.movers.Remove(i); moved != (intrusive.Ref{}) {
+				s.things.AtRef(moved).Value().Slot = uint32(i)
 			}
 			continue
 		}
@@ -280,7 +280,7 @@ func (s *Sim) spawn() {
 	if c.IsNull() {
 		return // Counted by the arena's Full.
 	}
-	slot, ok := s.movers.Add(c.Handle())
+	slot, ok := s.movers.Add(c.Ref())
 	if !ok {
 		c.Delete() // Counted by the list's Full.
 		return
