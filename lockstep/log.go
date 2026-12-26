@@ -75,8 +75,9 @@ func (l *Log) Drain() { l.buf = l.buf[:0] }
 // Lost returns how many records did not fit.
 func (l *Log) Lost() int { return l.lost }
 
-// Input logs the input of tick. Ticks of inputs must increase; a replay steps a tick that has
-// none with the zero input.
+// Input logs the input of tick, as an [Encoder] or the game wrote it. Ticks of inputs must
+// increase. A replay decodes a tick that has none from no bytes, which for an Encoder's payloads
+// is a tick with nothing new: the log may skip an empty payload.
 func (l *Log) Input(tick uint32, in []byte) bool {
 	if tick <= l.lastInput && l.lastInput != 0 || tick == 0 {
 		panic("lockstep: input ticks must start at 1 and increase")

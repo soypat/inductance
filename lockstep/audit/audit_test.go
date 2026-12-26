@@ -124,8 +124,9 @@ const (
 )
 
 // play plays a toy game live, as a server would: it watches every transition and logs the
-// inputs, a checksum every second, a keyframe every 30 and the findings. Every idle-th tick, if
-// idle is not 0, both players rest: the input is zero and not logged.
+// inputs, a checksum every second, a keyframe every 30 and the findings. Now and then a player
+// asks to move, sensibly or not. Every idle-th tick, if idle is not 0, both players hold their
+// controls and ask nothing: the input is empty and not logged.
 func play(t *testing.T, seed uint64, policies [toy.Players]toy.Policy, ticks, idle int) (log []byte, findings []lockstep.Finding, end toy.World) {
 	s := toy.New(seed)
 	var l lockstep.Log
@@ -136,26 +137,41 @@ func play(t *testing.T, seed uint64, policies [toy.Players]toy.Policy, ticks, id
 	w.Configure(checks(), make([]lockstep.Finding, 0, 64))
 	w.Reset(s.State())
 	l.Keyframe(s.Tick, lockstep.Words(s.State()))
-	noise := [toy.Players]rng.PCG32{rng.New(seed + 100), rng.New(seed + 200)}
-	var buf []byte
+	var (
+		enc   lockstep.Encoder[toy.Cmd]
+		last  [toy.Players]toy.Cmd
+		ctl   [toy.Players]toy.Cmd
+		cmds  inductance.Commands
+		buf   []byte
+		noise = [toy.Players]rng.PCG32{rng.New(seed + 100), rng.New(seed + 200)}
+		moves = rng.New(seed + 300)
+	)
+	if err := enc.Reset(last[:]); err != nil {
+		t.Fatal(err)
+	}
+	cmds.Reset(make([]inductance.Command, 0, 1))
 	for range ticks {
-		var in toy.Input
-		rest := idle > 0 && int(s.Tick+1)%idle == 0
-		if !rest {
-			for i := range in {
-				in[i] = toy.Think(s, i, policies[i], &noise[i])
+		cmds.Clear()
+		if rest := idle > 0 && int(s.Tick+1)%idle == 0; !rest {
+			for i := range ctl {
+				ctl[i] = toy.Think(s, i, policies[i], &noise[i])
+			}
+			if moves.IntN(50) == 0 {
+				cmds.Push(inductance.Seat(moves.IntN(toy.Players+1)), inductance.Command{Kind: toy.Move, Args: [3]int32{int32(moves.IntN(10)) - 1, int32(moves.IntN(10)) - 1}})
 			}
 		}
+		in := toy.Input{Controls: ctl[:], Commands: cmds.All()}
 		s.Step(&in)
 		w.Observe(s.Tick, s.State(), &in)
-		if !rest {
-			l.Input(s.Tick, in.Append(buf[:0]))
+		if buf = enc.Append(buf[:0], &in); len(buf) > 0 && !l.Input(s.Tick, buf) {
+			enc.Full()
 		}
 		if s.Tick%30 == 0 {
 			l.Sum(s.Tick, lockstep.Sum(lockstep.Words(s.State())))
 		}
 		if s.Tick%900 == 0 {
 			l.Keyframe(s.Tick, lockstep.Words(s.State()))
+			enc.Full()
 		}
 		for _, f := range w.All() {
 			l.Finding(f)
@@ -194,6 +210,7 @@ func TestReplay(t *testing.T) {
 		{"wallhack", [2]toy.Policy{toy.Wallhack, toy.Honest}, 0, [2]bool{}, [2]bool{true, false}},
 		{"watcher", [2]toy.Policy{toy.Watcher, toy.Honest}, 0, [2]bool{}, [2]bool{}},
 		{"rests unlogged", [2]toy.Policy{toy.Aimbot, toy.Honest}, 7, [2]bool{true, false}, [2]bool{}},
+		{"often at rest", [2]toy.Policy{toy.Honest, toy.Watcher}, 2, [2]bool{}, [2]bool{}},
 	} {
 		for _, seed := range []uint64{1, 2, 3} {
 			log, live, end := play(t, seed, tc.policies, 3000, tc.idle)
@@ -205,11 +222,14 @@ func TestReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := audit.Replay(log, m, toy.Decode, &w, audit.Transitions[toy.World](&transitions, l)); err != nil {
+			if err := audit.Replay(log, m, decoder().Decode, &w, audit.Transitions[toy.World](&transitions, l)); err != nil {
 				t.Fatalf("%s seed %d: %v", tc.name, seed, err)
 			}
 			if m.World != end {
 				t.Errorf("%s seed %d: the replay ended in another state", tc.name, seed)
+			}
+			if end.Refused == 0 {
+				t.Errorf("%s seed %d: no command was refused, so the log may have carried none", tc.name, seed)
 			}
 			if !slices.Equal(w.All(), live) {
 				t.Errorf("%s seed %d: %d findings offline, %d live", tc.name, seed, len(w.All()), len(live))
@@ -241,19 +261,24 @@ func TestReplayRefusesAlteredLog(t *testing.T) {
 	}{
 		{"as logged", func([]byte) {}, nil},
 		{"a fire button flipped", func(log []byte) {
+			// In an input past the 100th that holds both controls whole, and is followed by
+			// another: player 0's buttons are its bytes 3 and 4.
 			var r lockstep.Reader
 			r.Reset(log)
+			var prev []byte
 			for n := 0; ; {
 				rec, ok, _ := r.Next()
 				if !ok {
+					t.Fatal("no input to alter")
+				}
+				if rec.Kind != lockstep.KindInput {
+					continue
+				}
+				if n++; n > 100 && prev != nil && prev[0] == 1 && rec.Data[0]&1 != 0 {
+					prev[3] ^= byte(toy.BtnFire) // Data aliases the log.
 					return
 				}
-				if rec.Kind == lockstep.KindInput {
-					if n++; n == 100 {
-						rec.Data[2] ^= byte(toy.BtnFire) // Data aliases the log.
-						return
-					}
-				}
+				prev = rec.Data
 			}
 		}, inductance.ErrChecksum},
 		{"a later keyframe's state altered", func(log []byte) {
@@ -282,9 +307,71 @@ func TestReplayRefusesAlteredLog(t *testing.T) {
 		} else {
 			tc.alter(altered)
 		}
-		err := audit.Replay(altered, &toy.Sim{}, toy.Decode, nil, nil)
+		err := audit.Replay(altered, &toy.Sim{}, decoder().Decode, nil, nil)
 		if !errors.Is(err, tc.want) && !(tc.want == nil && err == nil) {
 			t.Errorf("%s: got %v, want %v", tc.name, err, tc.want)
+		}
+	}
+}
+
+// decoder returns a decoder of the toy's inputs.
+func decoder() *lockstep.Decoder[toy.Cmd] {
+	var d lockstep.Decoder[toy.Cmd]
+	if err := d.Reset(make([]toy.Cmd, toy.Players), make([]inductance.Command, 0, 2)); err != nil {
+		panic(err)
+	}
+	return &d
+}
+
+// Controls are held through the ticks a log has no input for, and commands are not; and since a
+// replay starts at a keyframe, which holds no controls, the first input after it must hold them
+// all.
+func TestReplayHeld(t *testing.T) {
+	aim := func(a fix.Angle) [toy.Players]toy.Cmd { return [2]toy.Cmd{{Aim: a}, {Aim: a + 1}} }
+	// A move, and one refused: counted each time it is applied, so applying it twice shows.
+	moveTo := [2]inductance.Command{{Kind: toy.Move, From: 0, Args: [3]int32{2, 2}}, {Kind: toy.Move, From: 5}}
+	for _, tc := range []struct {
+		name string
+		full bool // The encoder is told of the keyframe.
+		want error
+	}{
+		{"told of the keyframe", true, nil},
+		{"not told", false, inductance.ErrFormat},
+	} {
+		s := toy.New(1)
+		var (
+			l    lockstep.Log
+			enc  lockstep.Encoder[toy.Cmd]
+			last [toy.Players]toy.Cmd
+		)
+		l.Configure(make([]byte, 0, 1<<12), lockstep.Header{Game: 1, Seed: 1, Size: uint32(unsafe.Sizeof(s.World))})
+		enc.Reset(last[:])
+		step := func(ctl [toy.Players]toy.Cmd, cmds []inductance.Command) {
+			in := toy.Input{Controls: ctl[:], Commands: cmds}
+			s.Step(&in)
+			if b := enc.Append(nil, &in); len(b) > 0 {
+				l.Input(s.Tick, b)
+			}
+		}
+		step(aim(100), nil) // Before the keyframe: what the replay starts from.
+		l.Keyframe(s.Tick, lockstep.Words(s.State()))
+		if tc.full {
+			enc.Full()
+		}
+		step(aim(100), moveTo[:]) // Controls as before.
+		step(aim(100), nil)       // Nothing new: not logged.
+		step(aim(200), nil)
+		for range 5 {
+			step(aim(200), nil)
+		}
+		l.Sum(s.Tick, lockstep.Sum(lockstep.Words(s.State())))
+		m := &toy.Sim{}
+		err := audit.Replay(l.Bytes(), m, decoder().Decode, nil, nil)
+		if !errors.Is(err, tc.want) && !(tc.want == nil && err == nil) {
+			t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
+		}
+		if err == nil && (m.World != s.World || m.Refused != 1 || m.Players[0].Aim != 200) {
+			t.Errorf("%s: the replay ended in another state: refused %d, aim %d", tc.name, m.Refused, m.Players[0].Aim)
 		}
 	}
 }

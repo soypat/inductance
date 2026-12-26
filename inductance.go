@@ -1,5 +1,6 @@
 // Package inductance holds the vocabulary the engine's packages share. So far that is the error
-// enum; handles, commands and events join it as the sim is built (DESIGN.md, section 2).
+// enum and the commands given to the sim; handles and events join it as the sim is built
+// (DESIGN.md, section 2).
 package inductance
 
 //go:generate stringer -type=Error -linecomment -output=error_string.go

@@ -2,5 +2,5 @@ github.com/chewxy/math32 v1.11.2 h1:IufN08Zwr1NKuWfY+4Tz55BcwKmyKKNdOP7KtumehnM=
 github.com/chewxy/math32 v1.11.2/go.mod h1:dOB2rcuFrCn6UHrze36WSLVPKtzPMRAQvBvUwkSsLqs=
 github.com/soypat/geometry v0.0.0-20261223210445-4e117f0564c8 h1:pV0tdo3urmx0r85EMxw2oOqA4J8R3Zy1uWQZRjpMzNQ=
 github.com/soypat/geometry v0.0.0-20261223210445-4e117f0564c8/go.mod h1:8sjIu2Uy3XSHX8MxxCENgMmActBY3KnZa5+c71Gvxp4=
-github.com/soypat/intrusive v0.0.0-20260717162350-614739d72e8e h1:Xasxeh3VN6Ug2maGFKLYJ+0uxlBiX9Nl9a30Au+LFeQ=
-github.com/soypat/intrusive v0.0.0-20260717162350-614739d72e8e/go.mod h1:k0SQOfui8ufmx4mGlXx9Tkmbye+cX8jlR/tmGjJJP5M=
+github.com/soypat/intrusive v0.0.0-20261225163807-171b16e14bd8 h1:J9IwfMtFY5LL3w3fhyRCbOPrVCQDkXAuKyIdQCXnR3M=
+github.com/soypat/intrusive v0.0.0-20261225163807-171b16e14bd8/go.mod h1:k0SQOfui8ufmx4mGlXx9Tkmbye+cX8jlR/tmGjJJP5M=

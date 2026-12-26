@@ -12,11 +12,10 @@
 package toy
 
 import (
-	"encoding/binary"
-
 	"github.com/soypat/inductance"
 	"github.com/soypat/inductance/arena"
 	"github.com/soypat/inductance/fix"
+	"github.com/soypat/inductance/lockstep"
 	"github.com/soypat/inductance/rng"
 	"github.com/soypat/intrusive"
 )
@@ -34,14 +33,18 @@ const (
 // BtnFire fires the gun.
 const BtnFire uint16 = 1
 
-// Cmd is one player's input for a tick.
+// Cmd is the control a player holds: where it aims and what it presses, 4 bytes.
 type Cmd struct {
 	Aim     fix.Angle
 	Buttons uint16
 }
 
-// Input is the input of a tick, 8 bytes.
-type Input [Players]Cmd
+// Input is the input of a tick: a Cmd per player, and the commands given.
+type Input = lockstep.Input[Cmd]
+
+// Move is the toy's one command: its sender moves to the centre of the cell (Args[0], Args[1]),
+// if it is a player and the cell is open. Otherwise it does nothing and is counted in Refused.
+const Move = inductance.CommandGame
 
 // Player is 16 bytes.
 type Player struct {
@@ -73,6 +76,7 @@ type World struct {
 	RNG     rng.PCG32
 	Walls   [Size * Size]uint8 // 1 for a wall.
 	Players [Players]Player
+	Refused uint32 // Commands that made no sense.
 	Arena   intrusive.Header
 	Things  [Things + 1]intrusive.Thing[Target, Kind] // The targets, and the null sink.
 	Dying   arena.Header
@@ -160,7 +164,8 @@ func (s *Sim) attach() {
 }
 
 // Step implements lockstep.Machine: last tick's dead are freed, clusters drift and come back
-// up to their number, then each player aims and maybe fires.
+// up to their number, the commands are carried out, then each player aims and maybe fires. A
+// player the input holds no control for holds still.
 func (s *Sim) Step(in *Input) {
 	s.attach()
 	w := &s.World
@@ -170,8 +175,14 @@ func (s *Sim) Step(in *Input) {
 	for range Clusters - s.movers.Len() {
 		s.spawn()
 	}
+	for i := range in.Commands {
+		s.apply(&in.Commands[i])
+	}
 	for i := range w.Players {
-		p, c := &w.Players[i], in[i]
+		if i >= len(in.Controls) {
+			break
+		}
+		p, c := &w.Players[i], in.Controls[i]
 		p.Aim = c.Aim
 		if c.Buttons&BtnFire == 0 {
 			continue
@@ -291,22 +302,15 @@ func (s *Sim) spawn() {
 	}
 }
 
-// Append appends the bytes of in to b, as a log records them.
-func (in *Input) Append(b []byte) []byte {
-	for _, c := range in {
-		b = binary.LittleEndian.AppendUint16(b, uint16(c.Aim))
-		b = binary.LittleEndian.AppendUint16(b, c.Buttons)
+// apply carries out c, given before this tick, or counts it as refused. Any command is valid
+// input: one that makes no sense changes nothing else.
+func (s *Sim) apply(c *inductance.Command) {
+	w := &s.World
+	x, y := c.Args[0], c.Args[1]
+	switch {
+	case c.Kind != Move, int(c.From) >= Players, x < 0, y < 0, x >= Size, y >= Size, w.Walls[y*Size+x] != 0:
+		w.Refused++
+	default:
+		w.Players[c.From].Pos = fix.Vec2{X: fix.Int(int(x)) + fix.Half, Y: fix.Int(int(y)) + fix.Half}
 	}
-	return b
-}
-
-// Decode reads in from b, the bytes Append made.
-func Decode(b []byte, in *Input) error {
-	if len(b) != 4*Players {
-		return inductance.ErrFormat
-	}
-	for i := range in {
-		in[i] = Cmd{Aim: fix.Angle(binary.LittleEndian.Uint16(b[4*i:])), Buttons: binary.LittleEndian.Uint16(b[4*i+2:])}
-	}
-	return nil
 }

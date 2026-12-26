@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/soypat/inductance"
 	"github.com/soypat/inductance/fix"
 	"github.com/soypat/inductance/lockstep"
 	"github.com/soypat/inductance/lockstep/audit"
@@ -70,14 +71,21 @@ func TestToyTwin(t *testing.T) {
 	for _, seed := range []uint64{1, 2, 3, 4} {
 		a := toy.New(seed)
 		r := rng.New(seed)
-		var cmd toy.Input
+		var (
+			ctl  [toy.Players]toy.Cmd
+			cmds [1]inductance.Command
+		)
 		locksteptest.Twin(t, a, func() lockstep.Machine[toy.World, toy.Input] { return &toy.Sim{} }, 5000, 97, func(tick int, in *toy.Input) {
-			for i := range cmd {
+			for i := range ctl {
 				if r.IntN(10) == 0 {
-					cmd[i] = toy.Cmd{Aim: fix.Angle(r.Uint32()), Buttons: uint16(r.Uint32())}
+					ctl[i] = toy.Cmd{Aim: fix.Angle(r.Uint32()), Buttons: uint16(r.Uint32())}
 				}
 			}
-			*in = cmd
+			in.Controls, in.Commands = ctl[:], nil
+			if r.IntN(20) == 0 { // A move, which makes sense or not.
+				cmds[0] = inductance.Command{Kind: toy.Move, From: inductance.Seat(r.IntN(4)), Args: [3]int32{int32(r.IntN(10)) - 1, int32(r.IntN(10)) - 1}}
+				in.Commands = cmds[:]
+			}
 		})
 	}
 }

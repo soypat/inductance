@@ -189,8 +189,9 @@ host loop (owned by the platform: desktop loop, browser animation frame, MCU sup
 
 Rules:
 
-- **Commands are the only way into the sim.** Local UI, AI players, the network, replays and tests
-  all produce the same command type through the same queue. There is no second path.
+- **A tick's input is the only way into the sim.** It is one value, made by the host: the control
+  each seat holds and the commands given before the tick (section 13.2). Local UI, AI players, the
+  network, replays and tests all produce it the same way. There is no second path.
 - **Contexts are typed.** Sim code receives a sim context that offers deterministic queries,
   fixed-point math and the synced RNG. View code receives a read-only view context. The type system
   enforces what Recoil enforces by running separate Lua states for synced and unsynced code.
@@ -625,8 +626,48 @@ about fifty parallel-for sites; everything else is single-threaded.
 
 ### 13.2 Commands
 
-Commands are the single input path into the sim (section 5): fixed-size, binary, stamped with the
-tick they apply to, validated on entry. They are also the unit of replay and of network traffic.
+A tick's input (section 5) is a `lockstep.Input` of two parts. It is the unit of replay and of
+network traffic.
+
+- **Controls**, one per seat: the game's own plain struct of action bits and aim, such as 8 bytes
+  of buttons, yaw and pitch. A control is held: it stays as it was until its seat changes it. A
+  shooter changes it most ticks, so it travels as itself, not as a command per change. An RTS has
+  none and uses `struct{}`. Engines in the Quake line split input the same way: a user command per
+  tick, beside rarer string commands.
+- **Commands**: discrete acts, such as an order, a purchase, a console edit or a join.
+  `inductance.Command` is 16 bytes: a 16-bit kind, the sender's seat, an options byte and three
+  `int32` arguments (fixed-point coordinates, a handle's index and generation, values). Recoil's is
+  an id, an options byte and up to 8 inline parameters (`Recoil:
+  rts/Sim/Units/CommandAI/Command.h`).
+
+Rules:
+
+- **Kinds below `CommandGame` are the engine's**: none, join and leave. A game numbers its own from
+  `CommandGame`. A kind the sim does not know does nothing.
+- **The sender is the host's word.** `Commands.Push` writes `From` itself, refuses the engine's
+  kinds from any seat but `Host`, and counts what it refuses. Recoil's server likewise checks only
+  that a message's player is its connection's, then broadcasts it (`Recoil:
+  rts/Net/GameServer.cpp`, `WrongPlayer`).
+- **Each kind is validated where it is applied.** That covers its sender's right (ownership, or a
+  set of admins kept in state), its ranges, and its handles, which resolve to the null sink when
+  stale. Any command is valid input: one that makes no sense does nothing, and the sim may count it
+  in its state. Recoil's peers check ownership as they apply a command (`Recoil:
+  rts/Net/NetCommands.cpp`, `CanControlTeam`).
+- **Privileged commands are game kinds** whose application checks a set kept in the state: debug
+  and console edits, as zombies' operations are. There is no second channel.
+- **A command carries no tick.** It applies at the tick of the input it travels in, as a Recoil
+  command applies at its place between two `NEWFRAME` messages.
+- **Bytes carry only what changed.** `lockstep.Encoder` writes the controls that changed, and the
+  commands; a tick with neither writes nothing. Controls are held outside the state, so the first
+  input a reader sees must hold them all. The encoder is told (`Full`) after a keyframe, after a
+  record the log refused, and when a peer joins, and a `lockstep.Decoder` refuses anything else as
+  a first input.
+- **One input, one payload.** The decoder accepts only what the encoder writes, so every payload it
+  accepts encodes back to itself. The fuzzer checks this. Malformed bytes give `ErrFormat` and
+  leave the decoder as it was.
+- **Rebinding keys stays in the view.** Controls carry actions; the client maps keys to them and
+  computes them from the keys held each frame. A log whose bits mean something else is of another
+  `Header.Game`, which a replay refuses.
 
 ### 13.3 Scripts: the engine/game seam
 
@@ -981,8 +1022,9 @@ Lessons the engine copies wherever they apply:
   recorded server message stream; ours is a stream of records:
   - a 28-byte header: magic, format, game version, content hash, seed and state size;
   - then records, each a kind byte, the tick delta and the length as uvarints, and a payload;
-  - an *input* record holds the bytes of one tick's commands, encoded by the game. A tick without
-    one steps with the zero input, so idle ticks cost nothing;
+  - an *input* record holds the bytes of one tick's input, as `lockstep.Encoder` or the game wrote
+    them. A tick without one is decoded from no bytes: for an encoder's payloads, the controls held
+    and no commands. So a tick in which nothing changed costs nothing;
   - a *keyframe* holds a sum and the state's bytes;
   - a *sum* record holds a checksum to check a replay against;
   - a *finding* holds the evidence of a live check (below).
@@ -1170,8 +1212,9 @@ revisit it. Changing one follows section 1 like any other change and updates its
   `Transform`, `DrawList`, `Poses`) and the parallel `Builder`, which allocates its chunk and worker
   tables in `Configure` and imports `par`. `render/soft` is a runtime package that allocates its scratch
   in `Configure`, and `render/raster` is a leaf. Section 2 puts the draw list in the root package,
-  which so far holds only the error enum: `render` plays that role for rendering. *Revisit when*
-  the root package gains handles and commands: `render` merges into it or stays its rendering half.
+  which holds the error enum and the commands: `render` plays that role for rendering. Handles are
+  `intrusive.Ref`, used through `arena`. *Revisit when* the root package gains handles or events:
+  `render` merges into it or stays its rendering half.
 - **Draw list encoding.** An item is a `uint64`: 4 bits of pass, 12 of material and 16 of mesh in
   the high half, a 32-bit slot in the low half. Limits: 16 passes, 4096 materials, 65536 meshes,
   2³² slots. One integer per item makes the sort an integer sort. *Revisit when* a transparent pass
@@ -1382,22 +1425,20 @@ revisit it. Changing one follows section 1 like any other change and updates its
     - a 4 KB log, drained as it fills;
     - a 64-entry ring, 512 B;
     - 32 findings, 512 B;
-    - one copy of the toy's 840-byte state (204 B before its targets moved into an arena).
+    - one copy of the toy's 844-byte state (204 B before its targets moved into an arena).
   - A log, a finding buffer or a ring that is full drops the record and counts it (section 8).
 
   *Revisit when* a state is large enough that the copy shows: checks would then read the
   previous values they need from the sim's own fields, and `Watch` would keep no copy.
-- **The log is not compressed.** An hour of the toy at 30 Hz is 1.23 MB:
-  - 8 bytes of input a tick, plus 3 bytes of framing, is 1.19 MB;
+- **The log is not compressed.** An hour of the toy at 30 Hz, with two honest players, is 1.24 MB:
+  - 106k input records with 8.0 bytes of payload on average, 0.85 MB, plus 3 bytes of framing
+    each, 0.32 MB;
   - a sum a second, 7 B, is 25 KB;
-  - a keyframe a minute, 213 B, is 13 KB.
+  - a keyframe a minute, 853 B, is 51 KB.
 
-  Findings add 15 B each: an aimbot and a wallhack flagged 15.5k times make it 1.46 MB.
-  *Revisit when* logs show in storage or bandwidth: code each input against the previous tick's.
-- **intrusive is used through `go.work`.** Its edits (`Attach`, `Ref`, `Full`, bounded loops)
-  are in `./local/intrusive`, not yet pushed. `go.mod` requires the published version (614739d),
-  which lacks them, so `GOWORK=off` builds of `arena` and the toy fail. *Revisit when* the edits
-  are pushed: bump `go.mod` before the engine's commit, as a fresh clone has no `go.work`.
+  Findings add 15 B each: an aimbot and a wallhack flagged 15.5k times add 0.23 MB. Inputs already
+  carry only what changed (below). *Revisit when* logs show in storage or bandwidth: a general
+  compressor over the blocks a log drains.
 - **Handles are 8 bytes**: a 32-bit index and a 32-bit generation. The LAOT's LIFO freelist is then
   safe (section 9), and an arena can hold 2³² things. kui packs 24 and 8 bits into 4 bytes.
   *Revisit when* commands carry many handles on the wire (section 17): a packed handle needs FIFO
@@ -1430,13 +1471,41 @@ revisit it. Changing one follows section 1 like any other change and updates its
   - A list's `Add` and `Remove` take 3.6 ns.
 
   *Revisit when* ticks kill hundreds: a dying bit in the entity, as Recoil's units carry `isDead`.
-- **A tick without an input record steps with the zero input.** For a game whose zero input means
-  "do nothing", idle ticks cost no log bytes. In the toy, the zero input aims at angle 0; the replay
-  still matches, because it steps the same zero input. Zombies is a game whose zero input is not
-  idle: a zero command means "disconnected". It logs every tick, and codes each input against the
-  previous tick's, so an unchanged tick costs 5 B. Six players log 11 to 14 MB an hour. *Revisit
-  when* a second game logs every tick: Replay could then repeat the previous input on a tick
-  without a record.
+- **A tick without an input record is decoded from no bytes.** For `lockstep.Decoder` that is a
+  tick with nothing new: the controls held and no commands. A tick in which no control changed and
+  nothing was given costs no log bytes, and a replay steps it as the live game did. Before inputs
+  held their controls, `Replay` stepped such a tick with the zero input, which for a game with held
+  controls lets go of every button. Zombies codes its own input and logs every tick, 5 B for an
+  unchanged one: six players log 11 to 14 MB an hour. *Revisit when* zombies moves onto
+  `lockstep.Input`: measure its hour again.
+- **Commands are 16 bytes.** Fixed, so they sit in arrays and in the state, and a script runtime
+  or a WASM module writes them with no binding per game. In zombies' shape, a console edit grows
+  from 12 to 16 B. A changed control shrinks from 10 to 8 B, because joining and leaving become
+  commands instead of 2 bytes of flags in every control. *Revisit when* a kind needs more than 12
+  bytes of arguments, or commands dominate bandwidth: varint arguments.
+- **The engine's kinds are 0 to 15.** Three are used: none, and join and leave, which name a seat
+  in `Args[0]` and come from the host alone. *Revisit when* the engine needs more than 16, such as
+  for reloading scripts or changing speed.
+- **Controls are coded whole per seat, named by a bit set.** A control that changed is written
+  whole; when all did, the set is left out.
+  - In an hour of the toy, an honest pair averages 8.0 B a tick, as both 4-byte aims move most
+    ticks, against 8 B before the toy moved onto `lockstep.Input`.
+  - Two watchers, which never stop turning, log 5% more than before: they pay a byte of flags each
+    tick.
+  - An aimbot that rests on its target logs 13% less.
+  - Encoding 8 seats with 2 changed takes 46–82 ns, and decoding 75–148 ns, on the i5-12400F. Its
+    clock swings 5×; within a run, decoding costs about 1.4× encoding.
+
+  *Revisit when* logs show: code each field against the one before, as aims change and buttons
+  mostly do not.
+- **Decoding is strict.** The decoder refuses:
+  - a seat set naming no seat, or every seat;
+  - a seat whose control did not change;
+  - an overlong count.
+
+  It costs a comparison per changed seat. It buys a fuzz test that every accepted payload encodes
+  back to itself, run on 24.6 million inputs a minute, and logs whose bytes a running hash can sign
+  later. *Revisit when* the comparison shows in a profile.
 - **A log vouches for the state, not for every byte of it.** Replay checks each sum and keyframe
   against the state it replays. An altered input whose effect is gone by the next sum therefore
   goes unnoticed. In zombies, flipping one bit of a yaw that the next tick overwrites does this,

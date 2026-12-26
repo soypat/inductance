@@ -1,7 +1,6 @@
 package toy_test
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/soypat/inductance"
@@ -13,25 +12,32 @@ import (
 	"github.com/soypat/intrusive"
 )
 
-// An input decodes from the bytes it appends, and from no other length: a log cut or padded
-// mid-input does not replay.
-func TestDecode(t *testing.T) {
-	in := toy.Input{{Aim: 0x1234, Buttons: toy.BtnFire}, {Aim: 0xfedc, Buttons: 0x8000}}
-	b := in.Append([]byte{0xaa})[1:]
+// A move takes its sender to the centre of an open cell. One from no player, to a wall or
+// outside the arena, or of another kind, changes nothing but the count of refusals.
+func TestMove(t *testing.T) {
+	centre := func(x, y int) fix.Vec2 { return fix.Vec2{X: fix.Int(x) + fix.Half, Y: fix.Int(y) + fix.Half} }
+	start := toy.New(1).Players
 	for _, tc := range []struct {
-		name string
-		b    []byte
-		want error
+		name    string
+		c       inductance.Command
+		want    [toy.Players]fix.Vec2
+		refused uint32
 	}{
-		{"as appended", b, nil},
-		{"empty", nil, inductance.ErrFormat},
-		{"cut short", b[:len(b)-1], inductance.ErrFormat},
-		{"padded", append(b[:len(b):len(b)], 0), inductance.ErrFormat},
+		{"player 1 to an open cell", inductance.Command{Kind: toy.Move, From: 1, Args: [3]int32{2, 2}}, [2]fix.Vec2{start[0].Pos, centre(2, 2)}, 0},
+		{"player 0 to the far corner", inductance.Command{Kind: toy.Move, From: 0, Args: [3]int32{7, 7}}, [2]fix.Vec2{centre(7, 7), start[1].Pos}, 0},
+		{"into a wall", inductance.Command{Kind: toy.Move, From: 0, Args: [3]int32{3, 1}}, [2]fix.Vec2{start[0].Pos, start[1].Pos}, 1},
+		{"outside, east", inductance.Command{Kind: toy.Move, From: 0, Args: [3]int32{8, 0}}, [2]fix.Vec2{start[0].Pos, start[1].Pos}, 1},
+		{"outside, south", inductance.Command{Kind: toy.Move, From: 0, Args: [3]int32{0, -1}}, [2]fix.Vec2{start[0].Pos, start[1].Pos}, 1},
+		{"from a seat with no player", inductance.Command{Kind: toy.Move, From: 2, Args: [3]int32{2, 2}}, [2]fix.Vec2{start[0].Pos, start[1].Pos}, 1},
+		{"from the host", inductance.Command{Kind: toy.Move, From: inductance.Host, Args: [3]int32{2, 2}}, [2]fix.Vec2{start[0].Pos, start[1].Pos}, 1},
+		{"of an engine kind", inductance.Command{Kind: inductance.CommandJoin, From: inductance.Host, Args: [3]int32{0}}, [2]fix.Vec2{start[0].Pos, start[1].Pos}, 1},
 	} {
-		var got toy.Input
-		err := toy.Decode(tc.b, &got)
-		if !errors.Is(err, tc.want) || err == nil && got != in {
-			t.Errorf("%s: got %v and %v, want %v", tc.name, got, err, tc.want)
+		s := toy.New(1)
+		cmds := [1]inductance.Command{tc.c}
+		var ctl [toy.Players]toy.Cmd
+		s.Step(&toy.Input{Controls: ctl[:], Commands: cmds[:]})
+		if got := [2]fix.Vec2{s.Players[0].Pos, s.Players[1].Pos}; got != tc.want || s.Refused != tc.refused {
+			t.Errorf("%s: players at %v with %d refused, want %v with %d", tc.name, got, s.Refused, tc.want, tc.refused)
 		}
 	}
 }
@@ -48,8 +54,8 @@ func TestArena(t *testing.T) {
 		r, noise := rng.New(seed), rng.New(seed+1)
 		var shards, clusters int // Killed: shards alone, clusters with shards.
 		for range 3000 {
-			in := toy.Input{toy.Think(s, 0, toy.Aimbot, &noise)}
-			in[1] = toy.Cmd{Aim: fix.Angle(r.Uint32()), Buttons: uint16(r.Uint32() & 1)}
+			ctl := [toy.Players]toy.Cmd{toy.Think(s, 0, toy.Aimbot, &noise), {Aim: fix.Angle(r.Uint32()), Buttons: uint16(r.Uint32() & 1)}}
+			in := toy.Input{Controls: ctl[:]}
 			s.Step(&in)
 			w.Observe(s.Tick, s.State(), &in)
 			if len(w.All()) != 0 {
@@ -93,8 +99,8 @@ func TestDeadAreNoTargets(t *testing.T) {
 	place(half(7), half(0))      // Behind a, east.
 	place(half(7), half(6))
 	east, north := fix.Angle(0), fix.Angle(1<<14)
-	in := toy.Input{{Aim: east, Buttons: toy.BtnFire}}
-	s.Step(&in)
+	ctl := [toy.Players]toy.Cmd{{Aim: east, Buttons: toy.BtnFire}}
+	s.Step(&toy.Input{Controls: ctl[:]})
 	noise := rng.New(1)
 	if s.Players[0].Score != 1 || !l.AtRef(a).IsValid() {
 		t.Fatalf("the shot east scored %d, and the target it killed is gone: %v", s.Players[0].Score, !l.AtRef(a).IsValid())
@@ -111,9 +117,14 @@ func TestStepDoesNotAllocate(t *testing.T) {
 	w.Configure([]lockstep.Check[toy.World, toy.Input]{toy.InArena, toy.ScoreKept, toy.ArenaKept(), toy.Snap(fix.Degrees(fix.Int(20))), toy.Tracking(fix.Degrees(fix.Int(3)), 20)}, make([]lockstep.Finding, 0, 1024))
 	w.Reset(s.State())
 	noise := rng.New(2)
-	var in toy.Input // Reused, as a game's input buffer is: the checks are func values, which in escapes to.
+	var ( // Reused, as a game's input buffers are: the checks are func values, which in escapes to.
+		ctl  [toy.Players]toy.Cmd
+		cmds [1]inductance.Command
+		in   = toy.Input{Controls: ctl[:], Commands: cmds[:]}
+	)
 	if n := testing.AllocsPerRun(500, func() {
-		in = toy.Input{toy.Think(s, 0, toy.Aimbot, &noise), toy.Think(s, 1, toy.Wallhack, &noise)}
+		ctl = [toy.Players]toy.Cmd{toy.Think(s, 0, toy.Aimbot, &noise), toy.Think(s, 1, toy.Wallhack, &noise)}
+		cmds[0] = inductance.Command{Kind: toy.Move, From: inductance.Seat(s.Tick % 3), Args: [3]int32{int32(s.Tick % 9), 2}}
 		s.Step(&in)
 		w.Observe(s.Tick, s.State(), &in)
 		w.Clear()
@@ -126,10 +137,11 @@ func TestStepDoesNotAllocate(t *testing.T) {
 func BenchmarkStep(b *testing.B) {
 	s := toy.New(1)
 	r := rng.New(2)
-	var in toy.Input
+	var ctl [toy.Players]toy.Cmd
+	in := toy.Input{Controls: ctl[:]}
 	for b.Loop() {
-		for i := range in {
-			in[i] = toy.Cmd{Aim: fix.Angle(r.Uint32()), Buttons: uint16(r.Uint32() & 3 / 3)}
+		for i := range ctl {
+			ctl[i] = toy.Cmd{Aim: fix.Angle(r.Uint32()), Buttons: uint16(r.Uint32() & 3 / 3)}
 		}
 		s.Step(&in)
 	}

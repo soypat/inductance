@@ -159,9 +159,9 @@ func (f *leaf) value(b []byte) int64 {
 }
 
 // Replay re-simulates log on m. It loads the first keyframe into m's state, then steps m with
-// each input that follows, decoded by decode; a tick without an input steps with the zero input.
-// decode is called once per input record, in the order of the log, so it may keep state, such as
-// the previous input to decode a delta against.
+// each input that follows, decoded by decode. A tick without an input record is decoded from no
+// bytes: for a [lockstep.Decoder], the controls held and no commands. decode is called once per
+// tick, in order, so it may keep state, such as the controls to decode a change against.
 //
 // It checks the state against every later keyframe and sum record of the log, and returns
 // ErrChecksum at the first that differs: a log altered after the fact, or a sim that is not
@@ -186,7 +186,7 @@ func Replay[S, C any](log []byte, m lockstep.Machine[S, C], decode func(b []byte
 		started bool
 		tick    uint32 // Of the state.
 		prev    S
-		zero    C
+		in      C
 	)
 	step := func(in *C) {
 		tick++
@@ -200,6 +200,14 @@ func Replay[S, C any](log []byte, m lockstep.Machine[S, C], decode func(b []byte
 		if each != nil {
 			each(tick, &prev, state)
 		}
+	}
+	// gap steps a tick the log has no input for.
+	gap := func() error {
+		if err := decode(nil, &in); err != nil {
+			return fmt.Errorf("audit: tick %d, which has no input: %w", tick+1, err)
+		}
+		step(&in)
+		return nil
 	}
 	for {
 		rec, ok, err := r.Next()
@@ -228,9 +236,10 @@ func Replay[S, C any](log []byte, m lockstep.Machine[S, C], decode func(b []byte
 				return fmt.Errorf("audit: input of tick %d after tick %d: %w", rec.Tick, tick, inductance.ErrFormat)
 			}
 			for tick+1 < rec.Tick { // Counted: tick rises to rec.Tick.
-				step(&zero)
+				if err := gap(); err != nil {
+					return err
+				}
 			}
-			var in C
 			if err := decode(rec.Data, &in); err != nil {
 				return fmt.Errorf("audit: input of tick %d: %w", rec.Tick, err)
 			}
@@ -240,7 +249,9 @@ func Replay[S, C any](log []byte, m lockstep.Machine[S, C], decode func(b []byte
 				return fmt.Errorf("audit: checksum of tick %d after tick %d: %w", rec.Tick, tick, inductance.ErrFormat)
 			}
 			for tick < rec.Tick { // Counted: tick rises to rec.Tick.
-				step(&zero)
+				if err := gap(); err != nil {
+					return err
+				}
 			}
 			if lockstep.Sum(words) != rec.Sum {
 				return fmt.Errorf("audit: tick %d: %w", rec.Tick, inductance.ErrChecksum)
