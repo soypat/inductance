@@ -101,6 +101,49 @@ func TestPacerConfigure(t *testing.T) {
 	}
 }
 
+func TestPacerAlpha(t *testing.T) {
+	// At 60 Hz a tick is 16_666_666 ns; at 2000‰, 8_333_333.
+	for _, tc := range []struct {
+		name     string
+		permille int   // The speed, set before Start.
+		start    bool  // Start(0), then Due(due).
+		due      int64 // When Due is called.
+		after    int   // If not 0, the speed set at due after Due; -1 pauses.
+		now      int64
+		want     float32
+	}{
+		{"before Start", 1000, false, 0, 0, 5, 1},
+		{"just after a tick", 1000, true, 0, 0, 0, 0},
+		{"halfway", 1000, true, 0, 0, 8_333_333, 0.5},
+		{"a quarter on", 1000, true, 16_666_666, 0, 16_666_666 + 4_166_666, 0.25},
+		{"a tick due", 1000, true, 0, 0, 16_666_666, 1},
+		{"long past due", 1000, true, 0, 0, second, 1},
+		{"paused", 1000, true, 0, -1, 4_000_000, 1},
+		{"twice as fast", 2000, true, 0, 0, 4_166_666, 0.5},
+		{"faster mid-tick, the next tick further than a step", 1000, true, 0, 2000, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var p Pacer
+			p.Configure(60, 100, 10*second)
+			p.SetSpeed(0, tc.permille)
+			if tc.start {
+				p.Start(0)
+				p.Due(tc.due)
+			}
+			if tc.after != 0 {
+				p.SetSpeed(tc.due, max(tc.after, 0))
+			}
+			if got := p.Alpha(tc.now); math.Abs(float64(got-tc.want)) > 1e-6 {
+				t.Errorf("alpha %v, want %v", got, tc.want)
+			}
+		})
+	}
+	var zero Pacer
+	if zero.Alpha(0) != 1 {
+		t.Error("the zero value's alpha is not 1")
+	}
+}
+
 func TestPacerDoesNotAllocate(t *testing.T) {
 	var p Pacer
 	p.Configure(60, 4, second)
@@ -110,6 +153,7 @@ func TestPacerDoesNotAllocate(t *testing.T) {
 		now += 7e6
 		p.Due(now)
 		p.Next()
+		p.Alpha(now)
 	}); n != 0 {
 		t.Errorf("%v allocations a call", n)
 	}

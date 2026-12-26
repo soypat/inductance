@@ -121,6 +121,13 @@ func TestStreamReset(t *testing.T) {
 	if zero.Put(Everyone, []byte{1}) || zero.Lost() != 1 {
 		t.Error("the zero value took a message")
 	}
+	zero.Done(0)
+	if zero.Next(0) != nil {
+		t.Error("the zero value gave a message")
+	}
+	if r, held := zero.Slowest(); r != -1 || held != 0 {
+		t.Errorf("the zero value's slowest is %d holding %d", r, held)
+	}
 	var s Stream
 	readers := []StreamReader{{open: true}}
 	s.Reset(make([]byte, 64), readers)

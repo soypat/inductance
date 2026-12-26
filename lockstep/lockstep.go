@@ -21,7 +21,9 @@ import (
 )
 
 // Machine is a deterministic simulation: its state S and its input C of one tick. Step must
-// depend on nothing but the state and the input.
+// depend on nothing but the state and the input. What a tick reports, such as its events, is kept
+// beside the state, so it is not summed, snapshotted or saved; a check reads it from the machine
+// it was built over.
 type Machine[S, C any] interface {
 	State() *S
 	Step(in *C)

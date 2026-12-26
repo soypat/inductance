@@ -23,10 +23,14 @@ const streamHead = 4
 // peer's snapshot comes before the ticks put after it. A message stays until every open reader
 // has passed it. Messages never wrap: one that does not fit before the end starts again at 0.
 //
-// It is not safe for concurrent use: Put, Open, Close, Next and Done go under the caller's lock.
-// The message Next returns stays put until Done, so a writer may send it without the lock; close
-// a reader only when its writer holds no message. The zero value has no readers and refuses
-// every message.
+// It is not safe for concurrent use: every method goes under the caller's lock. A writer that
+// sends without the lock copies its message out under it and calls Done before letting go; then
+// any reader may be closed at any time, which matters because the peer to drop is the one stuck
+// sending. A writer may instead send the message Next returns, which stays put until Done, and
+// save the copy; then a reader may be closed only when its writer holds no message.
+//
+// The zero value has no readers: it refuses every message, and Next gives nil. A reader r out of
+// range of the readers given to Reset panics.
 type Stream struct {
 	buf     []byte         // The caller's; its length a multiple of 4, as every message's place is.
 	readers []StreamReader // The caller's: one per peer.
@@ -133,6 +137,9 @@ func (s *Stream) Done(r int) {
 // next moves reader r past what is not for it, and returns the index and length of its next
 // message, or a length of 0 if there is none.
 func (s *Stream) next(r int) (at uint64, length int) {
+	if len(s.readers) == 0 {
+		return 0, 0 // The zero value.
+	}
 	rd := &s.readers[r]
 	n := uint64(len(s.buf))
 	for rd.open && rd.at < s.tail {

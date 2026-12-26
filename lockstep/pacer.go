@@ -65,7 +65,8 @@ func (p *Pacer) setSpeed(permille int64) {
 	}
 }
 
-// Start makes the first tick due at now, and counts from there.
+// Start makes the first tick due at now, and counts from there. Call it again when ticks stopped
+// coming and must not be made up: a peer's playback does so when it had nothing to play.
 func (p *Pacer) Start(now int64) { p.next, p.acc = now, 0 }
 
 // Due returns how many ticks are due by now, at most burst, and counts them as given. Ticks past
@@ -99,6 +100,23 @@ func (p *Pacer) Next() int64 {
 		return math.MaxInt64
 	}
 	return p.next
+}
+
+// Alpha returns how far now is from the tick last given toward the next one due, from 0 to 1:
+// what a view interpolates between two states by. It is 1 when a tick is due and not yet given,
+// and before Start and while paused, so the newest state is drawn.
+func (p *Pacer) Alpha(now int64) float32 {
+	if p.speed == 0 || p.next == math.MaxInt64 {
+		return 1
+	}
+	d := p.next - now
+	switch {
+	case d <= 0:
+		return 1
+	case d >= p.step:
+		return 0
+	}
+	return 1 - float32(d)/float32(p.step)
 }
 
 // Dropped returns how many ticks were skipped by starting again.

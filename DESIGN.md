@@ -167,7 +167,8 @@ host loop (owned by the platform: desktop loop, browser animation frame, MCU sup
   draws `mix(prev, curr, alpha)`, accepting one tick of visual latency for smooth motion at any frame
   rate (`Recoil: rts/Sim/Objects/WorldObject.h`, `preFrameTra`). Smooth `alpha` so frames that land
   just after a tick do not repeat the previous image (Recoil documents this artifact in
-  `rts/Game/Game.cpp`).
+  `rts/Game/Game.cpp`). `Pacer.Alpha(now)` gives `alpha` from the pacer's own tick length, so a
+  game does not keep the rate and speed a second time to work it out.
 - **Speed factor and pause** scale how many ticks are due per second. Game time never reads the wall
   clock directly. `Pacer.SetSpeed` sets them, in thousandths: 0 pauses, and after a pause the next
   tick is due when play resumes, so a pause makes no burst. A peer drains a backlog of the host's
@@ -189,7 +190,7 @@ host loop (owned by the platform: desktop loop, browser animation frame, MCU sup
 | Numbers | Fixed point (section 7) | `float32` |
 | Determinism | Bit-identical on every peer | Not required |
 | May read | Only sim state and the tick's commands | Sim state (read-only, between ticks) and local input |
-| Writes to the other | Events the view may observe | Commands only |
+| Writes to the other | Events, kept beside its state, that the view reads after each tick (13.1) | Commands only |
 | RNG | Synced, seeded, part of sim state | Separate, unsynced |
 | Threads | Gather/apply only (section 12) | Free, as long as there are no races |
 
@@ -408,7 +409,7 @@ Lifetimes. Every buffer belongs to exactly one:
 |---|---|---|
 | Engine | Process exit | GPU device, pipelines, worker pool, def tables of a loaded content set |
 | Match | `Reset` between matches | Entity arenas, grids, path caches, script state arena |
-| Tick scratch | Start of each tick | Commands for the tick, events, query results, gather outputs |
+| Tick scratch | Start of each tick | Commands for the tick, events (beside the sim state, 13.1), query results, gather outputs |
 | Frame scratch | Start of each frame | Draw list, upload staging, debug geometry, UI draw list |
 | Worker scratch | Owned by one worker index | Per-worker query vectors, per-worker search state |
 
@@ -617,11 +618,54 @@ about fifty parallel-for sites; everything else is single-threaded.
 
 ### 13.1 Events
 
-- **Event kinds are an enum** with `stringer` names. Payloads are fixed-size values (kind, tick,
-  subject handle, other handle, a few integer parameters), so events live in arrays. Recoil lists
-  close to two hundred events in one X-macro file (`Recoil: rts/System/Events.def`).
+**Rule: events are how the sim tells the view and the tools what happened in a tick. They are kept
+beside the state, never in it.**
+
+- **Events replace the sim's calls into the view.** Recoil's sim plays sounds and starts effects
+  itself: a weapon that fires plays its sound (`Recoil: rts/Sim/Weapons/Weapon.cpp`,
+  `Channels::Battle->PlayRandomSample`), and a projectile starts its explosion
+  (`rts/Sim/Projectiles/PieceProjectile.cpp`, `explGenHandler.GenExplosion`). Section 5 forbids
+  that. Our sim appends an event; after the tick the view turns it into sounds (section 5.1) and
+  particles, the server into log lines, and checks into evidence.
+- **Event kinds are an enum** with `stringer` names. Payloads are fixed-size plain values, so events
+  live in arrays. Recoil lists close to two hundred events in one X-macro file
+  (`Recoil: rts/System/Events.def`). Until the engine emits events of its own, the type is the
+  game's: zombies' is 12 bytes (a position, a kind and three bytes that name slots), 64 a tick.
+  An engine event as first sketched here (kind, tick, subject handle, other handle, a few integer
+  parameters) would be 32 bytes.
+- **A tick's events are kept beside the state, never in it.** The game owns their buffer and gives
+  it to its sim when it configures it. The sim clears it when a step begins and appends to it during
+  the step. The slice the sim hands out aliases the buffer until the next step, as `Commands.All`
+  does. Reasons:
+  - The state is the sim's truth. Kept in it, events would ride into the checksum, snapshots, saves
+    and every copy a peer keeps (an interpolating client's previous state, a `Watch`'s), and the
+    sim would zero the whole array each tick only to keep the checksum equal. AGENTS.MD calls state
+    that ties tiers together accidental complexity.
+  - Each peer sizes its own buffer, as `Configure` sizes everything else: a server that runs checks
+    keeps every event, and a microcontroller's view fewer. Kept in the state, the size would be
+    part of the sync format, the same on every peer.
+  - The sync format changes only when the truth does. In the state, an event added for a new sound
+    would change the layout, the checksums and the snapshot version, and old replays would no
+    longer verify.
+  - Each tier is tested alone: a view test is given events, and a sim test reads its events without
+    checksums.
+  - Results stay with their producer and the consumer reads them, as lneto's `icmpv4.Client` keeps
+    its echo results in their own lists, apart from its protocol state.
+- **Checks and replays reach events from above.** A game's checks read its sim's events through the
+  closures it builds them as, over the sim it hands to `Watch` and `audit.Replay`. `lockstep` knows
+  nothing of events: `Check`, `Machine`, `Watch` and `Replay` stay as they are, and every tier
+  depends only on those below it.
+- **A full buffer drops and counts.** A peer's view misses an effect; the state misses nothing.
+  Where every event matters, as on a server that checks, a check reports the count.
+- **The view reads a tick's events right after that tick,** so a frame that runs several ticks sees
+  them all. Ticks run late, to catch up, skip their effects (zombies' `Ticked(late)`).
+- **Predicted effects play once.** A peer plays the effects of its own entity when it predicts
+  them, and skips that entity's events when the confirmed tick reports them (zombies' `Acted`, and
+  `mine` in its `Ticked`). Rollback would step ticks again and report their events again; the view
+  would then have to tell them apart by tick, kind and subject (section 24).
 - **Pay only for what is subscribed.** Each event kind has a subscriber list; nobody is called for an
-  event they did not ask for (`Recoil: rts/System/EventHandler.h`).
+  event they did not ask for (`Recoil: rts/System/EventHandler.h`). This is for scripts (section
+  13.3) and engine systems. A view written in Go subscribes by its `switch` over the array.
 - **Per-def watch masks** gate expensive per-entity events. In Recoil a game must opt in per unit
   type before collision and similar callbacks fire (`SetWatchUnit`, `SetWatchWeapon`).
 - **Events produced in parallel phases are deferred** to per-entity or per-worker buffers and
@@ -1532,6 +1576,14 @@ revisit it. Changing one follows section 1 like any other change and updates its
   kind for it; moved onto back, its state, log and broadcast stayed byte for byte the same, and 19
   lines became 10. *Revisit when* the engine needs more than 16, such as for reloading scripts or
   changing speed.
+- **Events are the game's type, kept beside the state.** Nothing in the engine emits events yet, so
+  the engine has no event type: zombies' 12-byte event fits its 8-bit slots and positions, where an
+  engine event with two handles would be 32 bytes. Moved beside the state, its 770 bytes leave
+  zombies' 44 KB world, which changes its layout and checksums once; after that, an event added for
+  a new sound changes neither. Cost did not decide this: in zombies it is under 1% of a tick either
+  way, a 44 KB copy taking 1.6 µs. AGENTS.MD did (section 13.1). *Revisit when* an engine system
+  emits events or scripts subscribe: the root package then gains `EventKind` (engine kinds below
+  16, as commands have), `Event` and the subscriber lists.
 - **Controls are coded whole per seat, named by a bit set.** A control that changed is written
   whole; when all did, the set is left out.
   - In an hour of the toy, an honest pair averages 8.0 B a tick, as both 4-byte aims move most
@@ -1584,19 +1636,31 @@ revisit it. Changing one follows section 1 like any other change and updates its
   missed. *Revisit when* players see the jump.
 - **Prediction is the game's, for its own entity.** The engine keeps the controls not yet taken
   (`Pending`, 568 B for zombies, 8 ns to push one and trim an ack). Rollback over `Machine` would
-  keep a second state (35 KB for zombies), step the whole world again about 7 times per confirmed
+  keep a second state (44 KB for zombies), step the whole world again about 7 times per confirmed
   tick at a 100 ms round trip, which zombies' tick costs of 25 µs to 0.3 ms make 1–13% of a core at
-  60 Hz, and fire the effects of each predicted tick again. *Revisit when* section 13.1's events
-  exist and a game needs other entities' reactions predicted.
+  60 Hz, and fire the effects of each predicted tick again. On zombies' port no correction was over
+  1 mm in 7,728 frames that played a tick, as before, and its frames played 0 ticks 20,496 times and
+  1 tick 12,966 times, as before; that was localhost in the lobby, so it shows no regression and
+  says nothing of a bad network. *Revisit when* a game needs other entities' reactions predicted:
+  its view must then play the effects of a tick stepped again only once, telling them apart by
+  tick, kind and subject (section 13.1).
 - **The host writes each message once.** One `Stream` with a reader per peer, rather than a copy per
   peer: zombies' 8 peers would otherwise hold 8 copies of every tick. A tick to 8 readers costs
   80–110 ns: one copy, a scan of the readers for the oldest place, and a header read per reader. A
-  reader is 16 B. *Revisit when* peers need different streams, as with interest management: then a
-  stream per kind of peer.
+  reader is 16 B. On zombies' port the server's tick went from one allocation of 96 B to none, and a
+  server with 6 clients from 255 to 248 allocations in 36 s. Its rings are 512 KB at the server and
+  256 KB in each client, so the live heap of that test grew from 1.7 to 4.1 MB: the old queues were
+  smaller while empty and grew under lag. Zombies' writers copy each message out under the lock,
+  some 50 B, and call `Done` before sending, so that dropping a peer stuck in a write never lets a
+  `Put` overwrite what it sends. *Revisit when* peers need different streams, as with interest
+  management: then a stream per kind of peer.
 - **A full stream refuses the new message.** Every message stays for every open reader, as a hole
   would break the deltas of the ticks; the host then drops or snapshots `Slowest`. With nothing
-  held the stream starts again at 0, so a message as large as the ring always fits then. *Revisit
-  when* a transport resends: positions would then serve as its acks.
+  held the stream starts again at 0, so a message as large as the ring always fits then. The limit
+  is bytes, not messages: zombies dropped a peer that never reads after 1,022 idle ticks with its
+  old queues and after 13,336 with the stream, which it estimates at 90 s in a fight; with a socket
+  under it, its 10 s write timeout comes first. *Revisit when* a transport resends: positions
+  would then serve as its acks.
 - **Pending holds at most 64 controls, as an inbox does.** The host keeps no more waiting, so older
   ones could only be replayed wrongly. *Revisit when* the inbox's limit moves.
 - **The log and the outbox both hold tick inputs.** The log is drained to disk; the outbox frees a
