@@ -125,3 +125,80 @@ func BenchmarkPacer(b *testing.B) {
 		p.Due(now)
 	}
 }
+
+func TestPacerSpeed(t *testing.T) {
+	type op struct {
+		speed    bool // SetSpeed, else Due.
+		now      int64
+		permille int // SetSpeed: the speed.
+		want     int // Due: ticks due.
+	}
+	due := func(now int64, want int) op { return op{now: now, want: want} }
+	speed := func(now int64, permille int) op { return op{speed: true, now: now, permille: permille} }
+	for _, tc := range []struct {
+		name string
+		ops  []op
+		next int64
+	}{
+		{"a change keeps the next tick's time", []op{due(0, 1), speed(5, 2000), due(16_666_665, 0), due(16_666_666, 1)}, 16_666_666 + 8_333_333},
+		{"paused gives nothing", []op{due(0, 1), speed(5, 0), due(16_666_666, 0), due(10*second, 0)}, math.MaxInt64},
+		{"after a pause the next tick is due at now", []op{due(0, 1), speed(5, 0), due(second/4, 0), speed(second/2, 1000), due(second/2, 1)}, second/2 + 16_666_666},
+		{"a speed changed while paused stays paused", []op{speed(0, 0), speed(5, 0), due(second, 0)}, math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var p Pacer
+			p.Configure(60, 100, second)
+			p.Start(0)
+			for k, o := range tc.ops {
+				if o.speed {
+					p.SetSpeed(o.now, o.permille)
+				} else if got := p.Due(o.now); got != o.want {
+					t.Fatalf("op %d, at %d: %d due, want %d", k, o.now, got, o.want)
+				}
+			}
+			if p.Next() != tc.next {
+				t.Errorf("next at %d, want %d", p.Next(), tc.next)
+			}
+		})
+	}
+}
+
+// TestPacerSpeedMinute paces a minute at 1.1 times 60 Hz: exactly 3,960 ticks, the next due at
+// exactly a minute.
+func TestPacerSpeedMinute(t *testing.T) {
+	var p Pacer
+	p.Configure(60, 1, second)
+	p.SetSpeed(0, 1100)
+	p.Start(0)
+	ticks := 0
+	for now := int64(0); now < 60*second; now += 1e6 {
+		ticks += p.Due(now)
+	}
+	if ticks != 3960 || p.Next() != 60*second {
+		t.Errorf("%d ticks, next at %d; want 3960, %d", ticks, p.Next(), 60*second)
+	}
+}
+
+func TestPacerSpeedPanics(t *testing.T) {
+	// At a million ticks a second, 1000‰ is a tick of 1000 ns; 1,000,001‰ would be under 1 ns.
+	for _, tc := range []struct{ rate, permille int }{{60, -1}, {1_000_000, 1_000_001}} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("rate %d at %d‰ did not panic", tc.rate, tc.permille)
+				}
+			}()
+			var p Pacer
+			p.Configure(tc.rate, 1, second)
+			p.SetSpeed(0, tc.permille)
+		}()
+	}
+	var fast Pacer
+	fast.Configure(1_000_000, 1, second)
+	fast.SetSpeed(0, 1_000_000) // A tick of 1 ns.
+	var zero Pacer
+	zero.SetSpeed(0, 2000)
+	if zero.Due(second) != 0 || zero.Next() != math.MaxInt64 {
+		t.Error("SetSpeed before Configure made ticks due")
+	}
+}

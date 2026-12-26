@@ -169,7 +169,9 @@ host loop (owned by the platform: desktop loop, browser animation frame, MCU sup
   just after a tick do not repeat the previous image (Recoil documents this artifact in
   `rts/Game/Game.cpp`).
 - **Speed factor and pause** scale how many ticks are due per second. Game time never reads the wall
-  clock directly.
+  clock directly. `Pacer.SetSpeed` sets them, in thousandths: 0 pauses, and after a pause the next
+  tick is due when play resumes, so a pause makes no burst. A peer drains a backlog of the host's
+  ticks with a speed above 1000.
 - **Headless** is the same loop without `view.Update` and render: servers, tests, replay benchmarks
   and MCU builds without a display.
 - **GPU work never blocks the loop.** Submission returns at once; completion is polled. Blocking
@@ -1026,6 +1028,19 @@ Lessons the engine copies wherever they apply:
   paces its sending. A flood pushes out the oldest, as Recoil drops a flooding player's oldest
   waiting packets past 512 (`ServerReadNet`). What to do with a backlog or a silence is the game's,
   a tier above.
+- **The host writes each message once** (`lockstep.Stream`). The host's outbox is one ring of
+  messages with a reader per peer, each at its own place. A message is for everyone or for one seat,
+  so a joining peer's snapshot comes before the ticks after it, by construction. A peer keeps what
+  it received in the same type, with one reader. When the ring is full the new message is refused,
+  because a delta-coded stream with a hole in it is no use: the host drops or snapshots the slowest
+  reader. Recoil's server instead copies every broadcast into each participant's queue
+  (`Recoil: rts/Net/GameServer.cpp`, `Broadcast`).
+- **Peers predict their own entity.** A peer keeps what it sent and the host has not taken in a
+  `lockstep.Pending`, numbered as the host's `Inbox` numbers them. Each ack trims it, and the game
+  replays what is left on the host's latest state for its own player alone. It paces its sending
+  by how many of its controls wait at the host, and its playback by how many of the host's ticks
+  wait with it, as Recoil's client consumes `30×speed + queued − 2×speed` frames a second to stay
+  about two behind (`Recoil: rts/Net/NetCommands.cpp`). The rules are the game's, a tier above.
 - **Checksums** are exchanged every few ticks (section 6).
 - **Speed follows the slowest peer.** Peers report load and the host lowers the speed factor before
   anyone falls too far behind (Recoil's CPU usage reports and speed control). Recoil's server looks
@@ -1543,9 +1558,20 @@ revisit it. Changing one follows section 1 like any other change and updates its
   later. *Revisit when* the comparison shows in a profile.
 - **An inbox holds at most 64 controls, each at its number's place.** Which wait is a `uint64` of
   bits, so a repeat costs a test, a late control fills its gap, and a pop finds the next with one
-  instruction. An `Inbox` is 56 bytes plus its ring: zombies' ring of 32 controls makes 312 B a
-  seat. A put and a pop take 12–14 ns a control on the i5-12400F, whatever the depth; `Pacer.Due`
-  takes 3–4 ns. *Revisit when* a game needs more than about a second of backlog at 60 Hz.
+  instruction. An `Inbox` is 56 bytes plus its ring. Zombies chose a ring of 64 controls, 4 KB for
+  its 8 seats, so that a second of controls that comes at once still folds without a loss. A put
+  and a pop take 12–14 ns a control on the i5-12400F, whatever the depth; `Pacer.Due` takes 3–4 ns.
+  Moved onto them, zombies' server measured:
+  - receiving a control: 0 allocations, 39–57 ns, the same as before within noise;
+  - a tick of 8 seats: 10.3 µs median, against 11.0 µs; its one allocation is the outgoing tick,
+    for the outbox to remove;
+  - time between ticks over 50 s: with a `time.Ticker`, p50 17.08 ms, max 33.26 ms, and 4 intervals
+    under 8 or over 25 ms, where the loop found a tick not due by a hair and ran two next time;
+    with the `Pacer` and a timer, p50 16.50 ms, max 17.86 ms, and none;
+  - a flood: the old rule cut a peer off at 136 controls waiting, so a server stalled 2.3 s sent
+    honest players away. Zombies now cuts a peer off at 1024 dropped controls, 17 s worth.
+
+  *Revisit when* a game needs more than about a second of backlog at 60 Hz.
 - **Catch-up is the game's.** `Inbox` gives what waits; folding a backlog and letting go of a silent
   seat's buttons are rules of game feel. Zombies takes one control a tick, folds all but 2 of more
   than 5 waiting by OR-ing their buttons, and lets go of buttons after 20 ticks without a control.
@@ -1556,6 +1582,26 @@ revisit it. Changing one follows section 1 like any other change and updates its
 - **After a stall the pacer starts again from now.** Zombies did so past 1 s; Recoil keeps 200 ms
   worth and drops the rest. Starting again spares the players a fast-forward through what they
   missed. *Revisit when* players see the jump.
+- **Prediction is the game's, for its own entity.** The engine keeps the controls not yet taken
+  (`Pending`, 568 B for zombies, 8 ns to push one and trim an ack). Rollback over `Machine` would
+  keep a second state (35 KB for zombies), step the whole world again about 7 times per confirmed
+  tick at a 100 ms round trip, which zombies' tick costs of 25 µs to 0.3 ms make 1–13% of a core at
+  60 Hz, and fire the effects of each predicted tick again. *Revisit when* section 13.1's events
+  exist and a game needs other entities' reactions predicted.
+- **The host writes each message once.** One `Stream` with a reader per peer, rather than a copy per
+  peer: zombies' 8 peers would otherwise hold 8 copies of every tick. A tick to 8 readers costs
+  80–110 ns: one copy, a scan of the readers for the oldest place, and a header read per reader. A
+  reader is 16 B. *Revisit when* peers need different streams, as with interest management: then a
+  stream per kind of peer.
+- **A full stream refuses the new message.** Every message stays for every open reader, as a hole
+  would break the deltas of the ticks; the host then drops or snapshots `Slowest`. With nothing
+  held the stream starts again at 0, so a message as large as the ring always fits then. *Revisit
+  when* a transport resends: positions would then serve as its acks.
+- **Pending holds at most 64 controls, as an inbox does.** The host keeps no more waiting, so older
+  ones could only be replayed wrongly. *Revisit when* the inbox's limit moves.
+- **The log and the outbox both hold tick inputs.** The log is drained to disk; the outbox frees a
+  message once every peer has read it. Sharing one buffer would tie the two lifetimes together.
+  *Revisit when* a host's memory cannot hold both: then peers read the log's records.
 - **A log vouches for the state, not for every byte of it.** Replay checks each sum and keyframe
   against the state it replays. An altered input whose effect is gone by the next sum therefore
   goes unnoticed. In zombies, flipping one bit of a yaw that the next tick overwrites does this,
