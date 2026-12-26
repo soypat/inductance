@@ -1,6 +1,7 @@
 // Package lockstep holds what keeps the peers of a deterministic simulation in step: views of the
-// state as words and bytes, its checksum, a ring of recent checksums, the log that records a game,
-// and the checks that watch each transition of the state.
+// state as words and bytes, its checksum, a ring of recent checksums, the input of a tick and its
+// bytes, the log that records a game, the checks that watch each transition of the state, and at
+// the host, the pacer of the ticks and the inbox of each seat's controls.
 //
 // The state of a sim is one plain value: integers of 8, 16 and 32 bits, in arrays and structs,
 // with no padding, no pointers, no bools and no floats (package lockstep/audit checks a type). A

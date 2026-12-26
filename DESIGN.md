@@ -156,6 +156,10 @@ host loop (owned by the platform: desktop loop, browser animation frame, MCU sup
   burst, but a burst is capped so a frame is always drawn. Recoil caps sim catch-up near 500 ms per
   iteration so draw never starves (`Recoil: coding-agents/ENGINE_PERFORMANCE.md`,
   `rts/Net/NetCommands.cpp`).
+- `lockstep.Pacer` counts the ticks due. They fall at exact multiples of a second divided by the
+  rate, so 60 Hz does not drift; one call gives at most `burst`; and more than `lag` behind, it
+  starts again from now and counts what it skipped. Recoil's server caps the time elapsed at 200 ms
+  a pass and drops the rest (`Recoil: rts/Net/GameServer.cpp`, `CreateNewFrame`).
 - **Push-driven, host-owned loop.** The engine has no hidden loop, goroutine or timer. Time enters
   only as the `now` argument to `Step`, so a test, a replay, a server or a microcontroller drive the
   same code. This is kui's `Scene.Step(now, events)` applied to the whole engine.
@@ -1009,12 +1013,24 @@ Lessons the engine copies wherever they apply:
 
 ## 17. Networking, replays and saves
 
-- **Lockstep.** The host paces ticks. A peer runs tick `t` only once it holds all commands for `t`.
-  Commands are scheduled a few ticks ahead to hide latency. Only commands travel; state never does
-  (`Recoil: rts/Net/Protocol/NetMessageTypes.h`: `NETMSG_NEWFRAME`, `NETMSG_COMMAND`).
+- **Lockstep.** The host paces ticks and never waits for a peer: what reached it before a tick goes
+  into that tick, and nothing is scheduled ahead. Recoil's server checks a command's sender and
+  broadcasts it at once; its frame is its place among the `NEWFRAME`s of the ordered stream
+  (`Recoil: rts/Net/GameServer.cpp`, `ProcessPacket`). A peer runs tick `t` once it holds `t`'s
+  input. Only inputs travel, and a keyframe to a peer that joins (`Recoil:
+  rts/Net/Protocol/NetMessageTypes.h`: `NETMSG_NEWFRAME`, `NETMSG_COMMAND`).
+- **Held controls wait at the host, in an inbox per seat** (`lockstep.Inbox`). Each control carries
+  the number its seat gave it, so a repeat, a late control and a lost one sort themselves out on any
+  transport. A tick takes one control a seat, and tells each seat its ack: the number of the newest
+  control taken, against which the client reconciles its prediction, and how many wait, by which it
+  paces its sending. A flood pushes out the oldest, as Recoil drops a flooding player's oldest
+  waiting packets past 512 (`ServerReadNet`). What to do with a backlog or a silence is the game's,
+  a tier above.
 - **Checksums** are exchanged every few ticks (section 6).
 - **Speed follows the slowest peer.** Peers report load and the host lowers the speed factor before
-  anyone falls too far behind (Recoil's CPU usage reports and speed control).
+  anyone falls too far behind (Recoil's CPU usage reports and speed control). Recoil's server looks
+  every 2 s, aims at 60% load on the median peer or 75% on the slowest, smooths each change, and
+  kicks nobody for lagging (`Recoil: rts/Net/GameServer.cpp`, `LagProtection`).
 - **Widths match the wire.** Handles and IDs are identical on every peer, so commands carry them
   as-is; their widths are chosen with the wire in mind (section 3).
 - **Transport is abstract**, in lneto's style: the engine does not assume UDP, TCP, WebRTC or a serial
@@ -1525,6 +1541,21 @@ revisit it. Changing one follows section 1 like any other change and updates its
   It costs a comparison per changed seat. It buys a fuzz test that every accepted payload encodes
   back to itself, run on 24.6 million inputs a minute, and logs whose bytes a running hash can sign
   later. *Revisit when* the comparison shows in a profile.
+- **An inbox holds at most 64 controls, each at its number's place.** Which wait is a `uint64` of
+  bits, so a repeat costs a test, a late control fills its gap, and a pop finds the next with one
+  instruction. An `Inbox` is 56 bytes plus its ring: zombies' ring of 32 controls makes 312 B a
+  seat. A put and a pop take 12–14 ns a control on the i5-12400F, whatever the depth; `Pacer.Due`
+  takes 3–4 ns. *Revisit when* a game needs more than about a second of backlog at 60 Hz.
+- **Catch-up is the game's.** `Inbox` gives what waits; folding a backlog and letting go of a silent
+  seat's buttons are rules of game feel. Zombies takes one control a tick, folds all but 2 of more
+  than 5 waiting by OR-ing their buttons, and lets go of buttons after 20 ticks without a control.
+  *Revisit when* a second game repeats those rules: they become a tier of `lockstep` above `Inbox`.
+- **A full inbox drops the oldest.** A held control matters most when new, and a flooding peer
+  drops only its own controls. Recoil drops a flooder's oldest waiting packets the same way.
+  *Revisit when* a game needs every control, as a turn-based one does.
+- **After a stall the pacer starts again from now.** Zombies did so past 1 s; Recoil keeps 200 ms
+  worth and drops the rest. Starting again spares the players a fast-forward through what they
+  missed. *Revisit when* players see the jump.
 - **A log vouches for the state, not for every byte of it.** Replay checks each sum and keyframe
   against the state it replays. An altered input whose effect is gone by the next sum therefore
   goes unnoticed. In zombies, flipping one bit of a yaw that the next tick overwrites does this,
