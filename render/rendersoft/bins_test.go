@@ -1,4 +1,4 @@
-package soft
+package rendersoft
 
 import (
 	"bytes"

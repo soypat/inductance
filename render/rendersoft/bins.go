@@ -1,4 +1,4 @@
-package soft
+package rendersoft
 
 import (
 	"image/color"
@@ -116,20 +116,20 @@ func (b *Bins) tiles(t *raster.Triangle) (c0, r0, c1, r1 int, ok bool) {
 // painting again repeats the frame.
 func (b *Bins) Paint(pool *par.Pool, lists []List, dst *raster.Image, bg color.NRGBA) {
 	if dst.W != b.w || dst.H != b.h {
-		panic("soft: Bins.Paint image size differs from BinsConfig")
+		panic("rendersoft: Bins.Paint image size differs from BinsConfig")
 	}
 	if pool == nil {
 		pool = &b.serial
 	}
 	if pool.NumWorkers() > len(b.workers) {
-		panic("soft: pool has more workers than BinsConfig.Workers")
+		panic("rendersoft: pool has more workers than BinsConfig.Workers")
 	}
 	if len(lists) > len(b.keep) {
-		panic("soft: more lists than BinsConfig.Lanes")
+		panic("rendersoft: more lists than BinsConfig.Lanes")
 	}
 	for i := range lists {
 		if lists[i].Len() >= 1<<laneBits {
-			panic("soft: list holds 2²⁴ triangles or more")
+			panic("rendersoft: list holds 2²⁴ triangles or more")
 		}
 	}
 	b.lists, b.dst, b.bg = lists, dst, bg

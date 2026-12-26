@@ -172,7 +172,7 @@ host loop (owned by the platform: desktop loop, browser animation frame, MCU sup
 - **Speed factor and pause** scale how many ticks are due per second. Game time never reads the wall
   clock directly. `Pacer.SetSpeed` sets them, in thousandths: 0 pauses, and after a pause the next
   tick is due when play resumes, so a pause makes no burst. A peer drains a backlog of the host's
-  ticks with a speed above 1000.
+  ticks with a speed above 1000. Who slows the game for whom is the game's (section 17).
 - **Headless** is the same loop without `view.Update` and render: servers, tests, replay benchmarks
   and MCU builds without a display.
 - **GPU work never blocks the loop.** Submission returns at once; completion is polled. Blocking
@@ -967,24 +967,24 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
   - Matrices multiply column vectors: `MVP = Projection × View × Model`. geometry's `Mat4` stores
     rows, so the WebGPU backend uploads `m.Transpose().Array()`.
   - Front faces are counterclockwise seen from outside, as in glTF.
-- **The software vertex stage hands triangles to a pluggable sink.** `soft.Stage` culls each mesh
+- **The software vertex stage hands triangles to a pluggable sink.** `rendersoft.Stage` culls each mesh
   by its bounding sphere against the frustum, transforms every vertex once, rejects triangles
   wholly outside one plane, clips the rest, projects them to integer subpixels, culls back faces
-  and hands each triangle to a `soft.Sink`. The stage never knows its sink, as lneto's
+  and hands each triangle to a `rendersoft.Sink`. The stage never knows its sink, as lneto's
   `tcp.Handler` never knows its `tcp.Policy`: where triangles are kept is a choice per game and
   per platform, made without touching the stage. Its scratch is sized per vertex of the largest
   mesh, at `Configure`. `Stage.Submit` consumes a frame's draw list: each item draws
   `meshes[key.Mesh()]` at `poses.Pose(slot)`.
-- **On several workers, the vertex stage runs in lanes.** `soft.Stages` gives each worker its own
+- **On several workers, the vertex stage runs in lanes.** `rendersoft.Stages` gives each worker its own
   `Stage` and splits the draw list into lanes: runs of consecutive items of about equal work. Lane
   i hands its triangles to sink i, so painting the sinks in order paints the list in order, and the
   pixels never depend on the number of workers (section 12). A single-core program never links it.
 
   | Sink | Memory | Vertex work | For |
   |---|---|---|---|
-  | `soft.List`: store per frame | 56 B per triangle (1000 → 56 KiB) in a caller-owned buffer, which can be a static array; overflow is counted and dropped | Once per frame. Each band then rejects every stored triangle outside it by its bounding box, about 20 integer operations | Microcontrollers with RAM to spare: the default |
+  | `rendersoft.List`: store per frame | 56 B per triangle (1000 → 56 KiB) in a caller-owned buffer, which can be a static array; overflow is counted and dropped | Once per frame. Each band then rejects every stored triangle outside it by its bounding box, about 20 integer operations | Microcontrollers with RAM to spare: the default |
   | `*raster.Rasterizer`: replay | None per triangle | Repeated for every band: the game calls `Begin` and `Draw` again per band | RAM-starved microcontrollers with an FPU; on soft float the repeated vertex work dominates |
-  | A `soft.List` per lane, painted in tiles by `soft.Bins` | A `soft.List` per lane, plus 4 B per (triangle, tile) pair in a caller-owned buffer, 8 B per tile and lane, 4 B per tile, and a depth tile per worker (2 B per pixel). When the pairs do not fit, triangles are painted in order while they fit and the rest are dropped whole and counted | Once per frame, by `soft.Stages` on every worker. Binning is a counting sort of the pairs, O(pairs), each lane on its own worker; then the tiles are painted on every worker. No locks: lanes and tiles are disjoint. Each tile draws lane 0's triangles, then lane 1's, so the pixels match one `soft.List`'s | Desktop and web |
+  | A `rendersoft.List` per lane, painted in tiles by `rendersoft.Bins` | A `rendersoft.List` per lane, plus 4 B per (triangle, tile) pair in a caller-owned buffer, 8 B per tile and lane, 4 B per tile, and a depth tile per worker (2 B per pixel). When the pairs do not fit, triangles are painted in order while they fit and the rest are dropped whole and counted | Once per frame, by `rendersoft.Stages` on every worker. Binning is a counting sort of the pairs, O(pairs), each lane on its own worker; then the tiles are painted on every worker. No locks: lanes and tiles are disjoint. Each tile draws lane 0's triangles, then lane 1's, so the pixels match one `rendersoft.List`'s | Desktop and web |
   | WebGPU backend | GPU buffers (section 14.2) | On the GPU | Desktop and web games |
 
 - **Clipping keeps shared edges watertight.** Triangles are clipped in clip space (Sutherland–
@@ -996,9 +996,26 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
   points: they walk it in opposite directions. Clipped triangles take their facing from the sign
   of det[x y w] in clip space, which stays valid when vertices lie behind the eye.
 - **A software frame reaches a desktop or browser screen through `bindings`.** The backend paints an
-  RGBA `raster.Image`; a binding shows it, on desktop by a GL texture upload and blit, in the
-  browser on a canvas. The core never imports a window, GL or `syscall/js` (section 2), and the
-  same image can be read back in tests.
+  RGBA `raster.Image`; a binding shows it. The core never imports a window, GL, WebGPU or
+  `syscall/js` (section 2), and the same image can be read back in tests.
+- **Presenting is a backend step, set by `render.Compose`.** A frame is a world picture at the
+  resolution the game can afford and an overlay at the screen's, for text and HUD. Presenting
+  smooths the world's edges if `Compose.Antialias` asks, scales it to the screen once by
+  `Compose.Filter` (linear, or nearest for a blocky look), and lays the overlay over it, so text
+  stays sharp whatever the world's resolution. Each layer has its contract, as kui's do:
+
+  | Layer | What it is | Memory |
+  |---|---|---|
+  | `render.Compose`, `Filter`, `Antialias` | Backend-neutral vocabulary; the WebGPU backend reads it too | A value |
+  | `rendersoft.Screen` | The software backend's present contract: `Resize`, `Size`, `Overlay(img, y0, y1)`, `Present(world, c)`, as kui's `display.Screen`. The host owns the window or canvas and tells the screen its size | Images stay the caller's; a screen keeps copies on the GPU or in the page |
+  | `rendersoft.Memory` | A `Screen` in memory: composes on the CPU in integers into an image the caller reads, for tests, screenshots and runs without a window. The reference the other screens are tested against | One buffer, the caller's or `Allocate`'s, sized up front by `rendersoft.MemorySize` for the largest screen and world |
+  | `presentwgpu.Screen` | WebGPU on desktop (wgpu-native) and in the browser (`navigator.gpu`), one Go API and one WGSL source: an FXAA pass, then a compose pass | World, smoothed and overlay textures, made again only when a size changes |
+  | `presentdom.Screen` | The fallback where the browser has no WebGPU: a 2D canvas, `drawImage` scaling, `raster.Antialias` on the CPU | Two offscreen canvases; the smoothed world and its luma, one allocation |
+  | `raster.Antialias` | The reference: FXAA in integers, a leaf. The WGSL pass mirrors it step for step and tests hold both to the same pixels | 1 B per pixel, the caller's or `Allocate`'s |
+
+  A game picks `presentwgpu` when an adapter is found and `presentdom` otherwise: the capability
+  and fallback the next bullet asks for. A GPU renderer, later, draws the world straight into
+  `presentwgpu`'s world texture on the same device.
 - **Every optional feature has a capability flag and a documented fallback.** BAR ships a
   no-geometry-shader version of each shader that uses one (`BAR: AGENTS.md`, `*_nogs` shaders).
 
@@ -1086,10 +1103,37 @@ Lessons the engine copies wherever they apply:
   wait with it, as Recoil's client consumes `30×speed + queued − 2×speed` frames a second to stay
   about two behind (`Recoil: rts/Net/NetCommands.cpp`). The rules are the game's, a tier above.
 - **Checksums** are exchanged every few ticks (section 6).
-- **Speed follows the slowest peer.** Peers report load and the host lowers the speed factor before
-  anyone falls too far behind (Recoil's CPU usage reports and speed control). Recoil's server looks
-  every 2 s, aims at 60% load on the median peer or 75% on the slowest, smooths each change, and
-  kicks nobody for lagging (`Recoil: rts/Net/GameServer.cpp`, `LagProtection`).
+- **Who waits for a slow peer is the game's.** Every peer runs the same ticks, so a peer whose sim
+  cannot keep up is either waited for, by slowing everyone, or left to catch up alone.
+  - An RTS waits. Peers report load and the host lowers the speed factor before anyone falls too
+    far behind. Recoil's clients send the share of time their sim takes once a second
+    (`Recoil: rts/Net/NetCommands.cpp`); its server looks every 2 s, aims at 60% load on the median
+    peer or 75% on the slowest, smooths each change, and kicks nobody for lagging
+    (`rts/Net/GameServer.cpp`, `LagProtection`).
+  - A twitch shooter cannot. Slowing the world in wall time stretches every window to react in,
+    while aiming stays real time. Its slow peer catches up alone, running late ticks without their
+    effects, and is dropped when it cannot, as zombies does; its sim must fit its slowest device
+    (section 3).
+  - The engine gives both the mechanism: `Pacer.SetSpeed` on the host, and bursts, lag and `Start`
+    on a peer. A load meter (the sim's share of wall time per window, the caller timing its own
+    step) comes with the first game that waits (section 24). The policy, the report on the wire,
+    and telling peers the speed so that their playback and `Pacer.Alpha` follow it are the game's.
+- **Shots are judged by what the shooter saw** (lag compensation), in a twitch shooter that wants
+  it. Not built; the pieces allow it, and they are the game's:
+  - The control or command carries the tick its sender saw and the fraction between ticks
+    (`Pacer.Alpha`, 8 bits are enough). The input log keeps them, so a replay judges alike.
+  - The sim keeps a few ticks of hit-volume history in its state. Unlike events it changes
+    outcomes, so every peer judges a shot alike and a snapshot carries the history to a peer that
+    joins. That is the difference from a client-server shooter, where only the server judges and
+    keeps about a second of player history (Valve's "Source Multiplayer Networking"; Bernier,
+    "Latency Compensating Methods in Client/Server In-game Protocol Design and Optimization", 2001).
+  - The sim caps how far back a shot may reach, as the claimed tick is untrusted input (section 5).
+  - A shooter never slows everyone, so N ticks back is always the same wall time.
+  - Estimated for zombies: 56 targets × about 12 B × 12 ticks (200 ms) ≈ 8 KB of state, about 18%
+    of its world; and about 3 B more for each control sent while firing, or nearly none if the
+    tick seen is coded against the control's number, which stays steady while sending and playing
+    run at the same rate. Engine help, such as a plain ring indexed by tick, waits for a second
+    game (section 20).
 - **Widths match the wire.** Handles and IDs are identical on every peer, so commands carry them
   as-is; their widths are chosen with the wire in mind (section 3).
 - **Transport is abstract**, in lneto's style: the engine does not assume UDP, TCP, WebRTC or a serial
@@ -1287,8 +1331,10 @@ revisit it. Changing one follows section 1 like any other change and updates its
   commits and version bumps. *Revisit when* movement and grids are built on it.
 - **Where the render packages sit.** `render` holds backend-neutral vocabulary (`Camera`,
   `Transform`, `DrawList`, `Poses`) and the parallel `Builder`, which allocates its chunk and worker
-  tables in `Configure` and imports `par`. `render/soft` is a runtime package that allocates its scratch
-  in `Configure`, and `render/raster` is a leaf. Section 2 puts the draw list in the root package,
+  tables in `Configure` and imports `par`. `render/rendersoft` is a runtime package that
+  allocates its scratch in `Configure`; its name never clashes with kui's software painter, package
+  `soft`, in a game that imports both. `render/raster` is a leaf, with its own error enum so that
+  it imports nothing of the engine. Section 2 puts the draw list in the root package,
   which holds the error enum and the commands: `render` plays that role for rendering. Handles are
   `intrusive.Ref`, used through `arena`. *Revisit when* the root package gains handles or events:
   `render` merges into it or stays its rendering half.
@@ -1368,9 +1414,9 @@ revisit it. Changing one follows section 1 like any other change and updates its
   coordinate range or subpixel precision changes.
 - **Desktop and web draw with the software backend.** The WebGPU backend is deferred: what it adds
   is throughput (a CPU left free for the sim, which matters most in single-threaded wasm; effects
-  heavy per pixel; energy), not capability. Its plan is kept in `local/webgpu-plan.md`. *Revisit
-  when* a game needs BAR's scale or per-pixel effects, or software painting crowds the sim out of
-  its tick.
+  heavy per pixel; energy), not capability. Its plan is kept in `local/webgpu-plan.md`. Only
+  presenting uses WebGPU so far (`presentwgpu`, below). *Revisit when* a game needs BAR's scale or
+  per-pixel effects, or software painting crowds the sim out of its tick.
 - **Software rendering on workers, measured.** The cubes example at 960×540, 64-pixel tiles, one
   lane per worker, on an i5-12400F (6 cores, 12 threads) shared with a desktop session. Median
   milliseconds per frame, for the vertex stage plus binning and painting. *Before* is one `Stage`
@@ -1470,7 +1516,7 @@ revisit it. Changing one follows section 1 like any other change and updates its
   outside the repository.
 - **A loop whose proven bound runs out returns `inductance.ErrBound`**, the one constant for every
   package. `render`'s split was the first proven loop; its sentinel moved to the enum, as did
-  `render` and `render/soft`'s configuration errors, now `ErrConfig`. `Builder.Build` clears the
+  `render` and `render/rendersoft`'s configuration errors, now `ErrConfig`. `Builder.Build` clears the
   list and returns the error; the cubes example logs it and stops. The bound costs one `bits.Len`
   per shard for each split, and its check is the range loop's own counter. *Revisit when* a caller
   must tell which loop ran out: tools wrap the constant with the context, as `audit.Replay` wraps
@@ -1583,7 +1629,11 @@ revisit it. Changing one follows section 1 like any other change and updates its
   a new sound changes neither. Cost did not decide this: in zombies it is under 1% of a tick either
   way, a 44 KB copy taking 1.6 µs. AGENTS.MD did (section 13.1). *Revisit when* an engine system
   emits events or scripts subscribe: the root package then gains `EventKind` (engine kinds below
-  16, as commands have), `Event` and the subscriber lists.
+  16, as commands have), `Event` and the subscriber lists. Zombies' port: its world is 43,692 B,
+  `Step` took 5.13 µs at the median before and 5.09 µs after, and the copy of its previous world
+  1.45 µs and 1.43 µs, both within noise, with no allocation. Its checks take the sim that was
+  stepped; a replay test finds the 59 snaps found live, and none when the checks read another sim.
+  Its bot game sums alike on native, wasm, 386 and TinyGo after the port.
 - **Controls are coded whole per seat, named by a bit set.** A control that changed is written
   whole; when all did, the set is left out.
   - In an hour of the toy, an honest pair averages 8.0 B a tick, as both 4-byte aims move most
@@ -1634,6 +1684,12 @@ revisit it. Changing one follows section 1 like any other change and updates its
 - **After a stall the pacer starts again from now.** Zombies did so past 1 s; Recoil keeps 200 ms
   worth and drops the rest. Starting again spares the players a fast-forward through what they
   missed. *Revisit when* players see the jump.
+- **The engine has no load meter yet.** Zombies, the one game, is a shooter: its sim takes 7 µs to
+  0.3 ms a tick, under 2% of a desktop core at 60 Hz, its slow peers fall behind from drawing,
+  which its automatic resolution adapts, and they catch up alone. It will not slow everyone
+  (section 17). *Revisit when* a game that waits for its peers, such as an RTS, has a sim share
+  past about 60% of wall time on its slowest target, Recoil's median target: then the meter goes
+  in `lockstep`, and the game builds the rest.
 - **Prediction is the game's, for its own entity.** The engine keeps the controls not yet taken
   (`Pending`, 568 B for zombies, 8 ns to push one and trim an ack). Rollback over `Machine` would
   keep a second state (44 KB for zombies), step the whole world again about 7 times per confirmed
@@ -1755,14 +1811,101 @@ revisit it. Changing one follows section 1 like any other change and updates its
 - **A field covers one rectangle.** A streamed world would resolve its window chunk by chunk.
   Worlds larger than a window need a field per sector with portals between them, as Supreme
   Commander 2 does. *Revisit when* the chunk tier is built.
-- **Desktop present path: a GL 3.3 core blit.** `presentgl` uploads the image into a texture with
-  `TexSubImage2D` and blits it with `BlitFramebuffer`, nearest filtering, flipping y. That is one
-  copy of 4 B per pixel per frame, from the CPU to the driver. *Revisit when* the WebGPU surface
-  exists: it replaces GL.
-- **Web present path: `putImageData`.** `presentdom` copies the image into a `Uint8ClampedArray`
-  with `js.CopyBytesToJS`, then puts it on a 2D canvas: two copies of 4 B per pixel per frame
-  (about 2 MiB each at 960×540). *Revisit when* the copies show in a profile; a WebGL texture
-  upload, or painting in a worker onto an `OffscreenCanvas`, are the alternatives.
+- **Desktop present path: WebGPU, and a GL 3.3 core blit for the cubes example.** `presentwgpu`
+  shows frames as section 14.6 says. `presentgl` uploads the image into a texture with
+  `TexSubImage2D` and blits it with `BlitFramebuffer`, nearest filtering, flipping y: one copy of
+  4 B per pixel per frame, no overlay, no smoothing. *Revisit when* the cubes example moves to
+  `rendersoft.Screen`: `presentgl` goes.
+- **Web present path: WebGPU, then a 2D canvas.** `presentwgpu` uploads the world with
+  `WriteTexture`, which copies nothing in JavaScript when the page exposes the wasm instance as a
+  global `wasm`. Without WebGPU, `presentdom.Screen` copies the world into a `Uint8ClampedArray`
+  with `js.CopyBytesToJS`, puts it on an offscreen canvas and draws that scaled: two copies of 4 B
+  per world pixel per frame. `presentdom.Canvas` keeps the old path, the canvas's own size and CSS
+  scaling, for the cubes example. *Revisit when* the canvas copies show in a profile of a browser
+  without WebGPU.
+- **WebGPU enters through presenting.** `presentwgpu` uses `github.com/oliverbestmann/webgpu` at
+  PR #27, `v1.38.2-0.20261223213247-94cc0f978330`: wgpu-native through cgo, its static libraries
+  shipped in the module, and the same API over `navigator.gpu` in wasm. It is the first piece of
+  the WebGPU backend (`local/webgpu-plan.md`): device, textures, WGSL. Only `bindings` requires it;
+  the core stays free of cgo. In the browser, `RequestAdapter`, `RequestDevice` and `Poll(true)`
+  block, so they are never called from a JavaScript callback. Measured on the i5-12400F with its
+  Radeon, waiting for the GPU each frame: a 768×432 world shown on a 1920×1080 screen takes
+  0.29–0.37 ms, and 0.45–0.49 ms with the FXAA pass. The tests compare against the CPU on a
+  headless device, natively and in headless Chrome (`--headless=new --enable-gpu
+  --ignore-gpu-blocklist --enable-features=Vulkan` gives the real GPU; without Vulkan there is no
+  adapter, or SwiftShader with `--enable-unsafe-webgpu`), and skip without an adapter. A frame
+  allocates nothing natively; in the browser the wgpu package allocates in its calls into
+  JavaScript, 37 times a frame. In the browser the surface takes the canvas format
+  `navigator.gpu.getPreferredCanvasFormat()` names: Chrome on Linux prefers `rgba8unorm` and copies
+  every frame of any other. *Revisit when* `renderwgpu` is built: it draws into the world texture
+  and the upload goes; or when the pin's PR is merged upstream.
+- **Zombies on `rendersoft.Screen`, measured (v183).** i5-12400F with an RX 6800, headless Chrome 159,
+  1920×1080 window, one wasm thread, the machine loaded by another program on about 6 cores, so
+  only differences count. ms per frame, mean of a turn in a fight indoors:
+
+  | | 432 lines | 720 lines |
+  |---|---|---|
+  | Before: own `putImageData`, enlarge to 720 lines, HUD in the picture | 31.4 | 53.6 |
+  | `presentdom.Screen` | 24.8 | 55.3 |
+  | `presentwgpu.Screen` with FXAA | 24.8 | 55.8 |
+  | of which: vertices 3.5, raster (`List.Paint`) 15.0 / 37.8, clear 1.1 / 3.1, fog and light 2.5 / 7.2, HUD and `Overlay` 1.0, `Present` 0.86 / 1.9 | | |
+
+  Before, the enlarge cost 6.4 ms at 432 lines and the copies 1.6 ms. FXAA adds 0.01 ms of CPU to
+  `presentwgpu.Present` and 5.9 ms to `presentdom` at 768×432 (18 ns per pixel), so zombies turns
+  it on by default only with WebGPU. At 720 lines nothing is gained: the HUD is now drawn at the
+  window's 1080 lines. The overlay is sent in bands of 16 lines that changed. `List.Paint` is 60
+  to 68% of the frame: the rasterizer is where the browser's time is. Desktop, hidden 1280×720
+  window: `Present` 0.68 ms on X11 and Wayland.
+- **Edge smoothing is a pass at presenting, FXAA's way, not coverage in the rasterizer.**
+  Coverage AA in `raster` would need a coverage value per edge pixel, blending into the depth-tested
+  band, and sorting or a second pass where triangles meet; it costs every pixel of every triangle
+  and changes what the rasterizer is. A post pass touches only the finished picture and runs on
+  the GPU when there is one. `raster.Antialias` is FXAA in integers: luma `(77r+150g+29b)>>8`, an
+  edge where the range among a pixel and its four neighbours passes the contrast (1/12, and 1/8 of
+  the brightest), its direction from second differences, a walk of up to 8 pixels each way to the
+  step's ends, a blend by the distance to the nearer end and a subpixel term. Measured at 768×432
+  over 240 shaded triangles, 14% of whose pixels are edges, single-threaded:
+
+  | Part | Native, ns per pixel | wasm (node), ns per pixel |
+  |---|---|---|
+  | Luma | 1.1 | 2.1 |
+  | Copy and contrast test, no edges | 2.8 | 6.4 |
+  | Whole pass, 14% edges | 10–13 | 18–21 |
+
+  An edge pixel costs about 50 ns native and 85 ns in wasm: nine lumas and the walks. The first
+  version read every luma through a closure with clamps and took 23 and 60 ns per pixel. On the
+  `presentdom` fallback at 432 lines the pass costs 3–7 ms a frame in wasm, which is why it is a
+  setting. *Revisit when* textures or alpha-tested sprites arrive (FXAA blurs their insides too), or
+  the world is drawn on the GPU, where multisampling replaces the pass.
+- **No workers in wasm.** Go's wasm has no threads (`GOWASM` offers `satconv` and `signext`), and
+  TinyGo's uses asyncify. Painting in Web Workers would mean a Go instance per worker and copying
+  bands between them. The browser frame instead moves its scaling and smoothing to the GPU.
+  *Revisit when* Go's wasm gets threads, or the world is drawn on the GPU.
+- **The host owns the screen's size; `rendersoft.Memory` is the reference.** Both presenters had
+  `Resize`, so it joined `rendersoft.Screen` (section 20), and zombies dropped the interface it had
+  written for it. The host sets the window's or canvas's size and tells the screen, so the size
+  has one owner, as lneto's stacks are given their NIC. `rendersoft.Memory` composes as the GPU samples:
+  nearest takes the pixel under each screen pixel's centre; linear blends the four around it with
+  weights in 256ths; the overlay blends with alpha in 255ths, rounded. Measured against it,
+  `presentwgpu` is exact for nearest and within 1 for linear and the overlay, and `presentdom`
+  within 2 (the canvas keeps premultiplied pixels and blends in its own precision). Zombies wrote
+  the first one, for still pictures. *Revisit when* a microcontroller display presents frames: it
+  composes band by band, which `Memory`'s whole frame does not.
+- **The overlay is an image.** `rendersoft.Screen.Overlay` takes a `raster.Image` the screen's size, so
+  any painter, kui's software painter or a game's own, fills it, and only the rows that changed are
+  uploaded. *Revisit when* a game's HUD is kui: kuiwgpu can paint it on the GPU, on the same device.
+- **The rasterizer, measured.** 768×432, 240 random triangles about a third of the screen on a side,
+  single-threaded, on the i5-12400F:
+
+  | Benchmark | Native, ns per pixel | wasm (node), ns per pixel |
+  |---|---|---|
+  | Flat colour, depth tested | 5.8–6.8 | 14.9–16.6 |
+  | Vertex colour, depth tested | 8.9–10.7 | 19.2–19.3 |
+  | Flat colour, no depth | 3.9–4.7 | 10.5–10.6 |
+
+  An opaque fast path in `Image.Span`, skipping the blend when alpha is 255, measured no faster in
+  wasm, interleaved (15.05 against 15.56 ns, 15.37 against 15.47, 15.17 against 15.35), and was not
+  kept. *Revisit when* a profile names `Span`.
 - **The `bindings` module replaces the engine with `../`.** The repository is not published, so
   `bindings/go.mod` requires the engine at the zero pseudo-version and replaces it with the parent
   directory. *Revisit when* the engine is published: require a real version and drop the replace.

@@ -1,4 +1,4 @@
-// Package soft is the vertex stage of the software render backend: it culls, transforms, clips
+// Package rendersoft is the vertex stage of the software render backend: it culls, transforms, clips
 // and projects meshes into the screen triangles that package raster fills.
 //
 // A [Stage] computes triangles and a [Sink] decides what becomes of them, the way a tcp.Policy
@@ -12,7 +12,7 @@
 //
 // Conventions are those of package render: right-handed Z-up world, WebGPU clip space. Front
 // faces are counterclockwise seen from outside the mesh.
-package soft
+package rendersoft
 
 import (
 	"image/color"
@@ -153,7 +153,7 @@ func (s *Stage) Stats() Stats { return s.stats }
 // mesh with more vertices than Config.MaxVertices panics.
 func (s *Stage) Draw(m *Mesh, t render.Transform, dst Sink) {
 	if len(m.Pos) > len(s.clip) {
-		panic("soft: mesh has more vertices than Config.MaxVertices")
+		panic("rendersoft: mesh has more vertices than Config.MaxVertices")
 	}
 	radius := m.Radius * t.Scale
 	if radius < 0 {

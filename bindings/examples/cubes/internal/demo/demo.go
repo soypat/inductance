@@ -13,7 +13,7 @@ import (
 	"github.com/soypat/inductance/par"
 	"github.com/soypat/inductance/render"
 	"github.com/soypat/inductance/render/raster"
-	"github.com/soypat/inductance/render/soft"
+	"github.com/soypat/inductance/render/rendersoft"
 )
 
 // Config configures a [Demo].
@@ -53,7 +53,7 @@ const (
 // Demo is the scene and the software backend drawing it.
 type Demo struct {
 	cfg     Config
-	meshes  []soft.Mesh
+	meshes  []rendersoft.Mesh
 	place   []ms3.Vec // Grid position of each slot's cube; slot 0 is the ground.
 	poses   render.PoseTable
 	tick    int64 // Ticks simulated.
@@ -62,10 +62,10 @@ type Demo struct {
 	list    render.DrawList
 	builder render.Builder
 	frustum ms3.Frustum // Of the frame being drawn, for culling.
-	stages  soft.Stages
-	lanes   []soft.List // One per worker: Stages fills them, Bins paints them.
-	sinks   []soft.Sink // The lanes as Stages' sinks.
-	bins    soft.Bins
+	stages  rendersoft.Stages
+	lanes   []rendersoft.List // One per worker: Stages fills them, Bins paints them.
+	sinks   []rendersoft.Sink // The lanes as Stages' sinks.
+	bins    rendersoft.Bins
 	pool    par.Pool
 	img     raster.Image
 	stats   Stats
@@ -80,7 +80,7 @@ func (d *Demo) Configure(cfg Config) error {
 	*d = Demo{cfg: cfg}
 	n := cfg.Grid*cfg.Grid + 1
 	half := float32(cfg.Grid) * spacing / 2
-	d.meshes = []soft.Mesh{
+	d.meshes = []rendersoft.Mesh{
 		meshGround: ground(half + spacing),
 		meshFlat:   cube(false),
 		meshSmooth: cube(true),
@@ -100,22 +100,22 @@ func (d *Demo) Configure(cfg Config) error {
 	}
 	d.builder.Reset(make([]render.Item, n))
 	lanes := cfg.Workers
-	err := d.stages.Configure(soft.StagesConfig{
-		Config:  soft.Config{Width: cfg.Width, Height: cfg.Height, MaxVertices: 8},
+	err := d.stages.Configure(rendersoft.StagesConfig{
+		Config:  rendersoft.Config{Width: cfg.Width, Height: cfg.Height, MaxVertices: 8},
 		Workers: cfg.Workers,
 		Lanes:   lanes,
 	})
 	if err != nil {
 		return err
 	}
-	if err := d.bins.Configure(soft.BinsConfig{Width: cfg.Width, Height: cfg.Height, Tile: 64, Workers: cfg.Workers, Lanes: lanes}); err != nil {
+	if err := d.bins.Configure(rendersoft.BinsConfig{Width: cfg.Width, Height: cfg.Height, Tile: 64, Workers: cfg.Workers, Lanes: lanes}); err != nil {
 		return err
 	}
 	// Lanes get about equal work, so each holds twice its share of every triangle visible, plus
 	// room for clipping, which can make several triangles of one.
 	maxTris := 12*n + 64
-	d.lanes = make([]soft.List, lanes)
-	d.sinks = make([]soft.Sink, lanes)
+	d.lanes = make([]rendersoft.List, lanes)
+	d.sinks = make([]rendersoft.Sink, lanes)
 	for i := range d.lanes {
 		d.lanes[i].Reset(make([]raster.Triangle, 2*maxTris/lanes+64))
 		d.sinks[i] = &d.lanes[i]
@@ -237,9 +237,9 @@ func (d *Demo) simulate() {
 }
 
 // ground returns a flat square of half size h on the plane z = 0, facing up.
-func ground(h float32) soft.Mesh {
+func ground(h float32) rendersoft.Mesh {
 	c := color.NRGBA{90, 130, 70, 255}
-	return soft.Mesh{
+	return rendersoft.Mesh{
 		Pos:    []ms3.Vec{{X: -h, Y: -h}, {X: h, Y: -h}, {X: h, Y: h}, {X: -h, Y: h}},
 		Face:   []color.NRGBA{c, c},
 		Index:  []uint16{0, 1, 2, 0, 2, 3},
@@ -249,8 +249,8 @@ func ground(h float32) soft.Mesh {
 
 // cube returns a cube of half size 1 around the origin, with its corners coloured by position
 // when smooth, or a colour per face otherwise.
-func cube(smooth bool) soft.Mesh {
-	m := soft.Mesh{
+func cube(smooth bool) rendersoft.Mesh {
+	m := rendersoft.Mesh{
 		Pos: []ms3.Vec{
 			{X: -1, Y: -1, Z: -1}, {X: 1, Y: -1, Z: -1}, {X: 1, Y: 1, Z: -1}, {X: -1, Y: 1, Z: -1},
 			{X: -1, Y: -1, Z: 1}, {X: 1, Y: -1, Z: 1}, {X: 1, Y: 1, Z: 1}, {X: -1, Y: 1, Z: 1},

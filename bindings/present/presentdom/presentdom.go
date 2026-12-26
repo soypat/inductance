@@ -1,8 +1,9 @@
 //go:build js
 
 // Package presentdom shows the software backend's frames on an HTML canvas, through the
-// canvas's 2D context: each frame is copied into an ImageData and put on the canvas. Scale the
-// canvas with CSS, for example with image-rendering: pixelated.
+// canvas's 2D context. [Screen] implements rendersoft.Screen, for browsers without WebGPU: it scales
+// and smooths as render.Compose says. [Canvas] only puts images of the canvas's size on it,
+// scaled by CSS, for example with image-rendering: pixelated.
 package presentdom
 
 import (
@@ -51,17 +52,7 @@ func (c *Canvas) Present(img *raster.Image) error {
 	if img.W != c.w || img.H != c.h {
 		return errSize
 	}
-	if img.Stride == 4*c.w {
-		js.CopyBytesToJS(c.array, img.Pix[:4*c.w*c.h])
-	} else {
-		if c.packed == nil {
-			c.packed = make([]byte, 4*c.w*c.h)
-		}
-		for y := range c.h {
-			copy(c.packed[4*c.w*y:4*c.w*(y+1)], img.Pix[y*img.Stride:])
-		}
-		js.CopyBytesToJS(c.array, c.packed)
-	}
+	c.packed = copyRows(c.array, img, 0, img.H, c.packed)
 	c.ctx.Call("putImageData", c.data, 0, 0)
 	return nil
 }

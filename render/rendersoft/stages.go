@@ -1,4 +1,4 @@
-package soft
+package rendersoft
 
 import (
 	"github.com/soypat/geometry/ms3"
@@ -83,10 +83,10 @@ func (s *Stages) Submit(pool *par.Pool, l *render.DrawList, meshes []Mesh, poses
 		pool = &s.serial
 	}
 	if pool.NumWorkers() > len(s.stages) {
-		panic("soft: pool has more workers than StagesConfig.Workers")
+		panic("rendersoft: pool has more workers than StagesConfig.Workers")
 	}
 	if len(dst) >= len(s.bounds) {
-		panic("soft: more sinks than StagesConfig.Lanes")
+		panic("rendersoft: more sinks than StagesConfig.Lanes")
 	}
 	s.split(l, meshes, len(dst))
 	s.list, s.meshes, s.poses, s.dst = l, meshes, poses, dst
