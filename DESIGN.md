@@ -642,16 +642,17 @@ network traffic.
 
 Rules:
 
-- **Kinds below `CommandGame` are the engine's**: none, join and leave. A game numbers its own from
-  `CommandGame`. A kind the sim does not know does nothing.
+- **Kinds below `CommandGame` are the engine's**: none, join, leave and back. A game numbers its
+  own from `CommandGame`. A kind the sim does not know does nothing.
 - **The sender is the host's word.** `Commands.Push` writes `From` itself, refuses the engine's
   kinds from any seat but `Host`, and counts what it refuses. Recoil's server likewise checks only
   that a message's player is its connection's, then broadcasts it (`Recoil:
   rts/Net/GameServer.cpp`, `WrongPlayer`).
 - **Each kind is validated where it is applied.** That covers its sender's right (ownership, or a
   set of admins kept in state), its ranges, and its handles, which resolve to the null sink when
-  stale. Any command is valid input: one that makes no sense does nothing, and the sim may count it
-  in its state. Recoil's peers check ownership as they apply a command (`Recoil:
+  stale. Engine kinds too: the sim checks that they come from `Host`, as a log it replays does not
+  pass through `Push`. Any command is valid input: one that makes no sense does nothing, and the
+  sim may count it in its state. Recoil's peers check ownership as they apply a command (`Recoil:
   rts/Net/NetCommands.cpp`, `CanControlTeam`).
 - **Privileged commands are game kinds** whose application checks a set kept in the state: debug
   and console edits, as zombies' operations are. There is no second channel.
@@ -1024,7 +1025,8 @@ Lessons the engine copies wherever they apply:
   - then records, each a kind byte, the tick delta and the length as uvarints, and a payload;
   - an *input* record holds the bytes of one tick's input, as `lockstep.Encoder` or the game wrote
     them. A tick without one is decoded from no bytes: for an encoder's payloads, the controls held
-    and no commands. So a tick in which nothing changed costs nothing;
+    and no commands. So a tick in which nothing changed costs nothing. A replay ends at the last
+    record, so a host logs a sum of its last tick when it closes a log;
   - a *keyframe* holds a sum and the state's bytes;
   - a *sum* record holds a checksum to check a replay against;
   - a *finding* holds the evidence of a live check (below).
@@ -1475,17 +1477,30 @@ revisit it. Changing one follows section 1 like any other change and updates its
   tick with nothing new: the controls held and no commands. A tick in which no control changed and
   nothing was given costs no log bytes, and a replay steps it as the live game did. Before inputs
   held their controls, `Replay` stepped such a tick with the zero input, which for a game with held
-  controls lets go of every button. Zombies codes its own input and logs every tick, 5 B for an
-  unchanged one: six players log 11 to 14 MB an hour. *Revisit when* zombies moves onto
-  `lockstep.Input`: measure its hour again.
+  controls lets go of every button. A replay ends at the log's last record, so a host closing a log
+  logs a sum of its last tick; zombies does.
+  - Zombies, moved onto `lockstep.Input`: an hour at 60 ticks a second, 6 bots in 8 seats, logs
+    10.0 MB, against 12.1 MB with its own codec, which wrote 5 B for an unchanged tick.
+  - With controls changing at 30 Hz it logs 6.2 MB, against 8.0 MB.
+  - With nobody touching anything, inputs fall from 653 KB to 3.9 KB, and the 1.8 MB left are
+    keyframes and sums.
+
+  A lost record looks like an idle tick; the replay then fails at the next sum. *Revisit when* a
+  tool must tell a lost record from an idle tick before that sum.
 - **Commands are 16 bytes.** Fixed, so they sit in arrays and in the state, and a script runtime
   or a WASM module writes them with no binding per game. In zombies' shape, a console edit grows
   from 12 to 16 B. A changed control shrinks from 10 to 8 B, because joining and leaving become
   commands instead of 2 bytes of flags in every control. *Revisit when* a kind needs more than 12
   bytes of arguments, or commands dominate bandwidth: varint arguments.
-- **The engine's kinds are 0 to 15.** Three are used: none, and join and leave, which name a seat
-  in `Args[0]` and come from the host alone. *Revisit when* the engine needs more than 16, such as
-  for reloading scripts or changing speed.
+- **The engine's kinds are 0 to 15.** Four are used: none, and join, leave and back, which name a
+  seat in `Args[0]` and come from the host alone. Join forgets who held the seat; back returns it
+  to the player who left it, with what the sim kept of them, as a reconnect needs. Back is the
+  engine's so that a player cannot send it, and so that netcode can give join, leave and back on
+  connecting and dropping, for any game. A back to a seat the sim never had a player in, or has
+  forgotten, is a join, as the host cannot always know what the sim kept. Zombies had added a game
+  kind for it; moved onto back, its state, log and broadcast stayed byte for byte the same, and 19
+  lines became 10. *Revisit when* the engine needs more than 16, such as for reloading scripts or
+  changing speed.
 - **Controls are coded whole per seat, named by a bit set.** A control that changed is written
   whole; when all did, the set is left out.
   - In an hour of the toy, an honest pair averages 8.0 B a tick, as both 4-byte aims move most
@@ -1495,6 +1510,10 @@ revisit it. Changing one follows section 1 like any other change and updates its
   - An aimbot that rests on its target logs 13% less.
   - Encoding 8 seats with 2 changed takes 46–82 ns, and decoding 75–148 ns, on the i5-12400F. Its
     clock swings 5×; within a run, decoding costs about 1.4× encoding.
+  - In zombies, 8 seats with its 8-byte control, encoding takes 25–43 ns a tick, against 28–35 ns
+    for its own codec. Decoding takes 30–60 ns, against 12–19 ns; where the difference goes is not
+    yet measured. Zombies' tick broadcast carries the same payload, which shrank it from 109 B to
+    48–73 B.
 
   *Revisit when* logs show: code each field against the one before, as aims change and buttons
   mostly do not.

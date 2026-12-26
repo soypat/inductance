@@ -161,7 +161,9 @@ func (f *leaf) value(b []byte) int64 {
 // Replay re-simulates log on m. It loads the first keyframe into m's state, then steps m with
 // each input that follows, decoded by decode. A tick without an input record is decoded from no
 // bytes: for a [lockstep.Decoder], the controls held and no commands. decode is called once per
-// tick, in order, so it may keep state, such as the controls to decode a change against.
+// tick, in order, so it may keep state, such as the controls to decode a change against. It stops
+// at the log's last record: ticks after it are not stepped, so a host logs a sum of its last tick
+// when it closes a log.
 //
 // It checks the state against every later keyframe and sum record of the log, and returns
 // ErrChecksum at the first that differs: a log altered after the fact, or a sim that is not

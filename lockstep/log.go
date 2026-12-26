@@ -77,7 +77,9 @@ func (l *Log) Lost() int { return l.lost }
 
 // Input logs the input of tick, as an [Encoder] or the game wrote it. Ticks of inputs must
 // increase. A replay decodes a tick that has none from no bytes, which for an Encoder's payloads
-// is a tick with nothing new: the log may skip an empty payload.
+// is a tick with nothing new: the log may skip an empty payload. A replay ends at the last record,
+// so the ticks after the last input that wrote nothing are not replayed: log a [Log.Sum] of the
+// last tick when closing a log.
 func (l *Log) Input(tick uint32, in []byte) bool {
 	if tick <= l.lastInput && l.lastInput != 0 || tick == 0 {
 		panic("lockstep: input ticks must start at 1 and increase")

@@ -17,6 +17,7 @@ const (
 	CommandNone  CommandKind = iota // none
 	CommandJoin                     // join
 	CommandLeave                    // leave
+	CommandBack                     // back
 	CommandGame  CommandKind = 16   // game
 )
 
@@ -25,6 +26,13 @@ const (
 //   - CommandJoin: a new player takes seat Args[0]. Whatever the sim kept of whoever held it
 //     before is forgotten.
 //   - CommandLeave: seat Args[0] empties.
+//   - CommandBack: the player who left seat Args[0] takes it again, and finds what the sim kept of
+//     them. A reconnect is a Back; a new player is a Join. To a seat the sim never had a player in,
+//     or has since forgotten, a Back is a Join: the host cannot always know what the sim kept. To
+//     a seat still taken, it does nothing.
+//
+// A seat out of range does nothing. The sim checks From == Host where it applies an engine kind,
+// as a log it replays does not pass through Commands.Push.
 
 // Command is one discrete act given to the sim: an order, a purchase, a console edit, a join. It
 // is 16 bytes and plain, so it sits in arrays, logs and messages as is. The tick it applies to is

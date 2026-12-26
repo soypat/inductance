@@ -179,6 +179,9 @@ func play(t *testing.T, seed uint64, policies [toy.Players]toy.Policy, ticks, id
 		findings = append(findings, w.All()...)
 		w.Clear()
 	}
+	if s.Tick%30 != 0 { // Closing: the replay reaches the idle ticks after the last input.
+		l.Sum(s.Tick, lockstep.Sum(lockstep.Words(s.State())))
+	}
 	if l.Lost() != 0 || w.Lost() != 0 {
 		t.Fatalf("lost %d records and %d findings", l.Lost(), w.Lost())
 	}

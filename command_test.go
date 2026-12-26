@@ -38,7 +38,7 @@ func TestCommandsPush(t *testing.T) {
 	}{
 		{"a seat's game command", 2, []push{{3, game, true}}, []inductance.Seat{3}, 0, 0},
 		{"order kept", 3, []push{{2, game, true}, {0, game + 1, true}, {1, game, true}}, []inductance.Seat{2, 0, 1}, 0, 0},
-		{"a seat may not join", 2, []push{{3, inductance.CommandJoin, false}, {3, inductance.CommandNone, false}, {3, game - 1, false}}, nil, 0, 3},
+		{"a seat may not join", 2, []push{{3, inductance.CommandJoin, false}, {3, inductance.CommandBack, false}, {3, inductance.CommandNone, false}, {3, game - 1, false}}, nil, 0, 4},
 		{"the host may", 3, []push{{inductance.Host, inductance.CommandJoin, true}, {inductance.Host, inductance.CommandLeave, true}, {inductance.Host, game, true}}, []inductance.Seat{inductance.Host, inductance.Host, inductance.Host}, 0, 0},
 		{"full", 1, []push{{0, game, true}, {1, game, false}, {1, inductance.CommandJoin, false}}, []inductance.Seat{0}, 1, 1},
 		{"no buffer", 0, []push{{0, game, false}}, nil, 1, 0},
