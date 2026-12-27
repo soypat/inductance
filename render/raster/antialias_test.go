@@ -199,7 +199,7 @@ func TestAntialiasAllocs(t *testing.T) {
 	}
 }
 
-// BenchmarkAntialias smooths a painted 768×432 screen and reports the time per pixel.
+// BenchmarkAntialias smooths a painted 768×432 screen and reports the time and cycles per pixel.
 func BenchmarkAntialias(b *testing.B) {
 	const w, h = 768, 432
 	src, dst := NewImage(w, h), NewImage(w, h)
@@ -208,8 +208,10 @@ func BenchmarkAntialias(b *testing.B) {
 	draw(&r, benchScene(w, h, 240))
 	var a Antialias
 	a.Allocate(w, h, AntialiasConfig{})
+	report := countCycles(b, w*h, "px")
 	for b.Loop() {
 		a.Apply(&dst, &src)
 	}
+	report()
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/(w*h), "ns/px")
 }

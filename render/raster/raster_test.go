@@ -144,6 +144,113 @@ func TestCoverage(t *testing.T) {
 	}
 }
 
+// inside reports whether the centre of screen pixel (x, y) lies in triangle abc under the
+// top-left rule, evaluated directly: on the same side of each edge as the opposite vertex, or
+// exactly on a top edge (horizontal, the triangle below it) or a left edge (the triangle to its
+// right). A triangle with no area holds nothing.
+func inside(a, b, c Vertex, x, y int) bool {
+	p := vtx(px(x)+SubPixel/2, px(y)+SubPixel/2)
+	// side returns which side of the line through e0 and e1 the point q lies on.
+	side := func(e0, e1, q Vertex) int64 {
+		return (int64(q.X)-int64(e0.X))*(int64(e1.Y)-int64(e0.Y)) - (int64(q.Y)-int64(e0.Y))*(int64(e1.X)-int64(e0.X))
+	}
+	for _, e := range [3][3]Vertex{{a, b, c}, {b, c, a}, {c, a, b}} { // Edge e[0]e[1], opposite vertex e[2].
+		o, s := side(e[0], e[1], e[2]), side(e[0], e[1], p)
+		switch {
+		case o == 0:
+			return false
+		case s == 0:
+			var topLeft bool
+			if dy := int64(e[1].Y) - int64(e[0].Y); dy == 0 {
+				topLeft = e[2].Y > e[0].Y
+			} else {
+				topLeft = o*dy > 0 // The opposite vertex, and so the triangle, is right of the edge.
+			}
+			if !topLeft {
+				return false
+			}
+		case (s > 0) != (o > 0):
+			return false
+		}
+	}
+	return true
+}
+
+// TestFillRule checks every pixel of a target, alone or as a band or tile of a larger screen,
+// against [inside] for triangles of every kind: each pixel is drawn once if its centre is inside
+// and never otherwise.
+func TestFillRule(t *testing.T) {
+	const w, h = 24, 20
+	rng := rand.New(rand.NewPCG(5, 6))
+	coord := func(lo, hi int32) int32 { return lo + rng.Int32N(hi-lo+1) }
+	centre := func(lo, hi int) int32 { return px(lo+rng.IntN(hi-lo+1)) + SubPixel/2 }
+	tests := []struct {
+		name string
+		tri  func() (a, b, c Vertex)
+	}{
+		{"small", func() (a, b, c Vertex) {
+			x, y := coord(-px(2), px(w+2)), coord(-px(2), px(h+2))
+			v := func() Vertex { return vtx(x+coord(-px(4), px(4)), y+coord(-px(4), px(4))) }
+			return v(), v(), v()
+		}},
+		{"reaching past the target", func() (a, b, c Vertex) {
+			v := func() Vertex { return vtx(coord(-px(w), px(2*w)), coord(-px(h), px(2*h))) }
+			return v(), v(), v()
+		}},
+		{"vertices on pixel centres", func() (a, b, c Vertex) {
+			v := func() Vertex { return vtx(centre(-3, w+3), centre(-3, h+3)) }
+			return v(), v(), v()
+		}},
+		{"axis-aligned edges on pixel centres", func() (a, b, c Vertex) {
+			x0, x1, y0, y1 := centre(-3, w+3), centre(-3, w+3), centre(-3, h+3), centre(-3, h+3)
+			return vtx(x0, y0), vtx(x1, y0), vtx(x0, y1)
+		}},
+		{"slivers", func() (a, b, c Vertex) {
+			a = vtx(coord(-px(w), px(2*w)), coord(-px(h), px(2*h)))
+			b = vtx(coord(-px(w), px(2*w)), coord(-px(h), px(2*h)))
+			return a, b, vtx(a.X+coord(-3, 3), a.Y+coord(-3, 3))
+		}},
+		{"long and almost horizontal", func() (a, b, c Vertex) {
+			y := coord(0, px(h))
+			return vtx(-MaxCoord, y), vtx(MaxCoord, y+coord(-SubPixel, SubPixel)), vtx(coord(-MaxCoord, MaxCoord), y+coord(-px(3), px(3)))
+		}},
+		{"long and almost vertical", func() (a, b, c Vertex) {
+			x := coord(0, px(w))
+			return vtx(x, -MaxCoord), vtx(x+coord(-SubPixel, SubPixel), MaxCoord), vtx(x+coord(-px(3), px(3)), coord(-MaxCoord, MaxCoord))
+		}},
+		{"guard band", func() (a, b, c Vertex) {
+			v := func() Vertex { return vtx(coord(-MaxCoord, MaxCoord), coord(-MaxCoord, MaxCoord)) }
+			return v(), v(), v()
+		}},
+	}
+	targets := []struct{ x, y, w, h int }{{0, 0, w, h}, {0, 7, w, 5}, {5, 3, 11, 9}, {-9, -4, w, h}}
+	for _, tt := range tests {
+		for range 300 {
+			a, b, c := tt.tri()
+			for _, tg := range targets {
+				for _, smooth := range []bool{false, true} {
+					dst := newCanvas(tg.w, tg.h)
+					var r Rasterizer
+					r.Reset(dst, tg.x, tg.y, nil)
+					draw(&r, []triangle{{a: a, b: b, c: c, smooth: smooth, col: color.NRGBA{A: 255}}})
+					for y := range tg.h {
+						for x := range tg.w {
+							want := 0
+							if inside(a, b, c, tg.x+x, tg.y+y) {
+								want = 1
+							}
+							if _, got := dst.at(x, y); got != want {
+								t.Fatalf("%s %v %v %v (smooth %v, target %+v): pixel (%d, %d) drawn %d times, want %d",
+									tt.name, a, b, c, smooth, tg, tg.x+x, tg.y+y, got, want)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // TestPartition checks the fill rule: meshes that tile a region larger than the target cover
 // every pixel of the target exactly once, including centres exactly on shared edges and vertices.
 func TestPartition(t *testing.T) {
@@ -341,9 +448,10 @@ func TestDepth(t *testing.T) {
 }
 
 // TestInterpolation checks every pixel of random triangles against the exact barycentric
-// interpolation of depth and colour at the pixel centre.
+// interpolation of depth and colour at the pixel centre. The target is wider than the chunks
+// the rasterizer hands its Target, so spans are cut.
 func TestInterpolation(t *testing.T) {
-	const w, h = 48, 48
+	const w, h = 3 * chunk / 2, 24
 	rng := rand.New(rand.NewPCG(7, 8))
 	for i := range 600 {
 		tr := scene(rng.Uint64(), w, h)[0]
@@ -392,6 +500,35 @@ func TestInterpolation(t *testing.T) {
 						t.Fatalf("triangle %+v: pixel (%d, %d) %s is %v, want %.3f", tr, x, y, c.name, c.got, c.want)
 					}
 				}
+			}
+		}
+	}
+}
+
+// TestDepthClamp checks that depths rounding outside [0, Far] are clamped, never wrapped: past Far
+// nothing is drawn, below 0 everything is.
+func TestDepthClamp(t *testing.T) {
+	const unit = 1 << attrBits // A depth step in plane units.
+	tests := []struct {
+		name   string
+		zv, gx int64 // Plane value of the first pixel, and the step to the next.
+		want   []uint16
+	}{
+		{"inside", 10 * unit, unit, []uint16{10, 11, 12}},
+		{"rounds to Far", int64(Far)*unit - unit/2, 0, []uint16{Far, Far, Far}},
+		{"rounds past Far", int64(Far)*unit + unit/2, 0, []uint16{Far, Far, Far}},
+		{"climbs past Far", int64(Far-1) * unit, unit, []uint16{Far - 1, Far, Far}},
+		{"below zero", -unit, unit, []uint16{0, 0, 1}},
+		{"just below zero", -unit/2 - 1, 0, []uint16{0, 0, 0}},
+	}
+	for _, tt := range tests {
+		depth := []uint16{Far, Far, Far}
+		var cov [3]uint8
+		depthTest(depth, cov[:], tt.zv, tt.gx)
+		for i, want := range tt.want {
+			drawn := want < Far
+			if depth[i] != want || (cov[i] == 255) != drawn {
+				t.Errorf("%s: pixel %d has depth %d, drawn %v; want %d, drawn %v", tt.name, i, depth[i], cov[i] == 255, want, drawn)
 			}
 		}
 	}

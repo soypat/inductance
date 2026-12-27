@@ -13,7 +13,10 @@
 // the world and the UI paint into the same band buffers.
 package raster
 
-import "image/color"
+import (
+	"encoding/binary"
+	"image/color"
+)
 
 const (
 	SubBits  = 4             // Fractional bits of vertex coordinates.
@@ -80,8 +83,13 @@ func (r *Rasterizer) Reset(dst Target, x0, y0 int, depth []uint16) {
 			panic("raster: depth buffer smaller than target")
 		}
 		depth = depth[:w*h]
-		for i := range depth {
-			depth[i] = Far
+		// Copying what is cleared onto the rest, doubling, is memmove natively and memory.copy
+		// in wasm, where it is 20 times faster than a store per value.
+		if len(depth) > 0 {
+			depth[0] = Far
+			for n := 1; n < len(depth); n *= 2 {
+				copy(depth[n:], depth[:n])
+			}
 		}
 	}
 	*r = Rasterizer{dst: dst, x0: x0, y0: y0, w: w, h: h, depth: depth}
@@ -104,7 +112,7 @@ func (r *Rasterizer) Flat(a, b, c Vertex, col color.NRGBA) {
 		z = t.plane(int64(t.v[0].Z), int64(t.v[1].Z), int64(t.v[2].Z))
 	}
 	for py := t.y0; py <= t.y1; py++ {
-		xs, xe := t.span(py)
+		xs, xe := t.row()
 		if xs > xe {
 			continue
 		}
@@ -119,16 +127,9 @@ func (r *Rasterizer) Flat(a, b, c Vertex, col color.NRGBA) {
 		depth := r.depth[ly*r.w+lx : ly*r.w+lx+n]
 		for i := 0; i < n; i += chunk {
 			cov := r.cov[:min(chunk, n-i)]
-			for j := range cov {
-				if zi := uint16(attr(zv, int64(Far))); zi < depth[i+j] {
-					depth[i+j] = zi
-					cov[j] = 255
-				} else {
-					cov[j] = 0
-				}
-				zv += z.gx
+			if depthTest(depth[i:], cov, zv+z.gx*int64(i), z.gx) > 0 { // Hidden chunks need no call.
+				r.dst.Span(ly, lx+i, cov, col)
 			}
-			r.dst.Span(ly, lx+i, cov, col)
 		}
 	}
 }
@@ -159,7 +160,7 @@ func (r *Rasterizer) Smooth(a, b, c Vertex) {
 		z = t.plane(int64(v[0].Z), int64(v[1].Z), int64(v[2].Z))
 	}
 	for py := t.y0; py <= t.y1; py++ {
-		xs, xe := t.span(py)
+		xs, xe := t.row()
 		if xs > xe {
 			continue
 		}
@@ -171,47 +172,104 @@ func (r *Rasterizer) Smooth(a, b, c Vertex) {
 			depth = r.depth[ly*r.w+lx : ly*r.w+lx+n]
 			zv = z.at(&t, xs, py)
 		}
-		buffered, run := 0, 0 // Pixels in r.rgba, and the span index of the first.
-		for i := range n {
-			pass := true
+		for i := 0; i < n; i += chunk {
+			m := min(chunk, n-i)
+			cov := r.full[:m]
 			if depth != nil {
-				if zi := uint16(attr(zv, int64(Far))); zi < depth[i] {
-					depth[i] = zi
-				} else {
-					pass = false
+				cov = r.cov[:m]
+				if depthTest(depth[i:], cov, zv+z.gx*int64(i), z.gx) == 0 {
+					continue
 				}
-				zv += z.gx
 			}
-			if pass {
-				if buffered == 0 {
-					run = i
+			// Shade each run of pixels that passed.
+			for j := 0; j < len(cov); {
+				for j < len(cov) && cov[j] == 0 {
+					j++
 				}
-				p := r.rgba[4*buffered : 4*buffered+4]
-				p[0], p[1], p[2], p[3] = uint8(attr(rv, 255)), uint8(attr(gv, 255)), uint8(attr(bv, 255)), 255
-				buffered++
-			}
-			rv, gv, bv = rv+pr.gx, gv+pg.gx, bv+pb.gx
-			if buffered > 0 && (!pass || buffered == chunk || i == n-1) {
-				r.dst.Pixels(ly, lx+run, r.rgba[:4*buffered])
-				buffered = 0
+				k := j
+				for k < len(cov) && cov[k] != 0 {
+					k++
+				}
+				if j == k {
+					break
+				}
+				at := int64(i + j)
+				rgba := r.rgba[:4*(k-j)]
+				shade(rgba, rv+pr.gx*at, gv+pg.gx*at, bv+pb.gx*at, pr.gx, pg.gx, pb.gx)
+				r.dst.Pixels(ly, lx+i+j, rgba)
+				j = k
 			}
 		}
 	}
 }
 
+// depthTest tests the len(cov) pixels from depth[0] on, the first at depth plane value zv and
+// each next gx further, against the depth buffer. It writes the depths of those nearer, marks
+// them 255 in cov and the others 0, and returns how many passed.
+func depthTest(depth []uint16, cov []uint8, zv, gx int64) (passed int) {
+	depth = depth[:len(cov)]
+	const half = 1 << (attrBits - 1)
+	last := zv + gx*int64(len(cov)-1)
+	if uint64(zv+half)>>attrBits <= uint64(Far) && uint64(last+half)>>attrBits <= uint64(Far) {
+		// Both ends round into the depth range, so every pixel between does: no clamps.
+		for j := range cov {
+			cov[j] = 0
+			if zi := uint16((zv + half) >> attrBits); zi < depth[j] {
+				depth[j] = zi
+				cov[j] = 255
+				passed++
+			}
+			zv += gx
+		}
+		return passed
+	}
+	for j := range cov {
+		cov[j] = 0
+		if zi := uint16(attr(zv, int64(Far))); zi < depth[j] {
+			depth[j] = zi
+			cov[j] = 255
+			passed++
+		}
+		zv += gx
+	}
+	return passed
+}
+
+// shade writes the opaque colours of the len(rgba)/4 pixels of a run, the first at plane values
+// rv, gv and bv and each next by the gradients rx, gx and bx.
+func shade(rgba []byte, rv, gv, bv, rx, gx, bx int64) {
+	for p := rgba; len(p) >= 4; p = p[4:] {
+		binary.LittleEndian.PutUint32(p, uint32(attr(rv, 255))|uint32(attr(gv, 255))<<8|uint32(attr(bv, 255))<<16|255<<24)
+		rv, gv, bv = rv+rx, gv+gx, bv+bx
+	}
+}
+
 // tri is a triangle set up for one target: positive winding, edges and the pixels to visit.
 type tri struct {
-	v      [3]Vertex
-	area   int64   // Twice the area in square subpixels, positive.
-	e      [3]edge // Edge i is opposite vertex i.
-	x0, x1 int     // Screen columns that may hold pixel centres inside, clipped to the target.
-	y0, y1 int     // Screen rows that may hold pixel centres inside, clipped to the target.
-	ox, oy int64   // Pixel holding vertex 0: the origin of attribute planes.
+	v    [3]Vertex
+	area int64 // Twice the area in square subpixels, positive.
+	// The edges that bound rows, at the current row: walk[:left] on the left, walk[right:] on
+	// the right. A horizontal edge bounds y0 or y1 instead.
+	walk        [3]walk
+	left, right int
+	x0, x1      int   // Screen columns that may hold pixel centres inside, clipped to the target.
+	y0, y1      int   // Screen rows that may hold pixel centres inside, clipped to the target.
+	ox, oy      int64 // Pixel holding vertex 0: the origin of attribute planes.
 }
 
 // edge is the half-plane a*px + b*py + c >= 0 of the pixel centres (px, py) inside one edge,
 // in screen pixels. The top-left rule is folded into c.
 type edge struct{ a, b, c int64 }
+
+// walk follows a non-horizontal edge down the rows without dividing. With d = |a|, the centres
+// inside it in row py are those at px >= -f when a > 0, and at px <= f when a < 0, where
+// f = floor((b*py + c) / d). f and its remainder step by the quotient and remainder of b / d
+// each row: the same values a division per row gives.
+type walk struct {
+	f, r int64 // floor((b*py + c) / d), and the remainder in [0, d).
+	q, s int64 // floor(b / d), and the remainder in [0, d): the step per row.
+	d    int64
+}
 
 // plane is an attribute times 2^attrBits at pixel (ox+i, oy+j): base + gx*i + gy*j. The values
 // follow from integer steps of the pixel position alone, never from where painting started, so
@@ -251,9 +309,47 @@ func (r *Rasterizer) setup(t *tri, a, b, c Vertex) bool {
 	}
 	t.v = [3]Vertex{a, b, c}
 	t.area = area
-	t.e = [3]edge{makeEdge(b, c), makeEdge(c, a), makeEdge(a, b)}
 	t.ox = floorDiv(int64(a.X), SubPixel)
 	t.oy = floorDiv(int64(a.Y), SubPixel)
+	edges := [3]edge{makeEdge(b, c), makeEdge(c, a), makeEdge(a, b)}
+	// A horizontal edge holds the centres of whole rows: those where b*py + c >= 0.
+	for _, e := range edges {
+		switch {
+		case e.a != 0:
+		case e.b > 0:
+			t.y0 = max(t.y0, int(ceilDiv(-e.c, e.b)))
+		default:
+			t.y1 = min(t.y1, int(floorDiv(e.c, -e.b)))
+		}
+	}
+	if t.y0 > t.y1 {
+		return false
+	}
+	// Walks bounding rows on the left fill walk from the front, those on the right from the back.
+	t.left, t.right = 0, len(t.walk)
+	for _, e := range edges {
+		var w *walk
+		switch {
+		case e.a > 0:
+			w = &t.walk[t.left]
+			t.left++
+			w.d = e.a
+		case e.a < 0:
+			t.right--
+			w = &t.walk[t.right]
+			w.d = -e.a
+		default:
+			continue
+		}
+		c := e.b*int64(t.y0) + e.c
+		w.f = floorDiv(c, w.d)
+		w.r = c - w.f*w.d
+		w.q, w.s = 0, 0
+		if t.y1 > t.y0 {
+			w.q = floorDiv(e.b, w.d)
+			w.s = e.b - w.q*w.d
+		}
+	}
 	return true
 }
 
@@ -284,23 +380,30 @@ func makeEdge(p, q Vertex) edge {
 	}
 }
 
-// span returns the first and last screen column of row py with pixel centres inside t, first
-// greater than last when none is.
-func (t *tri) span(py int) (first, last int) {
+// row returns the first and last screen column of the current row with pixel centres inside t,
+// first greater than last when none is, and steps t to the next row. Rows start at y0.
+func (t *tri) row() (first, last int) {
 	lo, hi := int64(t.x0), int64(t.x1)
-	for i := range t.e {
-		e := &t.e[i]
-		c := e.b*int64(py) + e.c
-		switch {
-		case e.a > 0:
-			lo = max(lo, ceilDiv(-c, e.a))
-		case e.a < 0:
-			hi = min(hi, floorDiv(c, -e.a))
-		case c < 0:
-			return 1, 0
-		}
+	left, right := t.walk[:t.left], t.walk[t.right:]
+	for i := range left {
+		lo = max(lo, -left[i].f)
+		left[i].step()
+	}
+	for i := range right {
+		hi = min(hi, right[i].f)
+		right[i].step()
 	}
 	return int(lo), int(hi)
+}
+
+// step moves w to the next row. It does not branch on the carry, which follows the edge's slope
+// and is no pattern a processor predicts.
+func (w *walk) step() {
+	w.f += w.q
+	w.r += w.s
+	carry := (w.d - 1 - w.r) >> 63 // -1 when the remainder reached d.
+	w.f -= carry
+	w.r -= w.d & carry
 }
 
 // plane returns the plane of the attribute with values s0, s1 and s2 at t's vertices.
@@ -331,13 +434,14 @@ func attr(v, hi int64) int64 {
 
 func clampGrad(g int64) int64 { return min(max(g, -maxGrad), maxGrad) }
 
-// floorDiv returns n/d rounded down. d must be positive.
+// floorDiv returns n/d rounded down. d must be positive, and n greater than math.MinInt64. It
+// divides unsigned: Go's wasm calls the runtime for every signed 64-bit division, to handle
+// MinInt64/-1, and divides unsigned in one instruction.
 func floorDiv(n, d int64) int64 {
-	q := n / d
-	if n%d != 0 && n < 0 {
-		q--
+	if n >= 0 {
+		return int64(uint64(n) / uint64(d))
 	}
-	return q
+	return -int64((uint64(-n) + uint64(d) - 1) / uint64(d))
 }
 
 // ceilDiv returns n/d rounded up. d must be positive.

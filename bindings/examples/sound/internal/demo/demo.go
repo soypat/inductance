@@ -9,6 +9,8 @@ import (
 
 	"github.com/soypat/geometry/ms3"
 	"github.com/soypat/inductance/audio"
+	"github.com/soypat/inductance/audio/synth"
+	"github.com/soypat/inductance/audio/synth/instrument"
 )
 
 // Rate is the output rate to configure a mixer with. The sounds are made at half of it.
@@ -57,11 +59,8 @@ func (d *Demo) Configure(p audio.Player) error {
 	}
 	d.list.Reset(make([]audio.Cmd, 0, 64))
 
-	clip := func(channels uint8, samples []float32) *audio.Clip {
-		return &audio.Clip{
-			Fmt: audio.Format{Rate: rate, Frames: uint32(len(samples) / int(channels)), Channels: channels},
-			PCM: audio.AppendPCM(nil, samples),
-		}
+	clip := func(samples []float32) *audio.Clip {
+		return &audio.Clip{Fmt: audio.Format{Rate: rate, Frames: uint32(len(samples)), Channels: 1}, PCM: audio.AppendPCM(nil, samples)}
 	}
 	// One second holds whole waves, so it repeats without a seam.
 	humming := make([]float32, rate)
@@ -76,29 +75,48 @@ func (d *Demo) Configure(p audio.Player) error {
 		low += 0.25 * (d.rng.Float64()*2 - 1 - low)
 		bang[i] = float32(math.Exp(-14*t) * math.Tanh(4*low+math.Sin(2*math.Pi*70*t)))
 	}
-	var tuning []float32 // Stereo: every note leans to one side.
-	for i, note := range []float64{0, 3, 7, 10, 12, 10, 7, 3} {
-		f := 220 * math.Pow(2, note/12)
-		side := float32(i%2) * 0.6
-		for j := range rate / 4 {
-			t := float64(j) / rate
-			x := float32(0.3 * math.Sin(2*math.Pi*f*t) * math.Exp(-9*t) * min(1, 200*t))
-			tuning = append(tuning, x*(1-side), x*(0.4+side))
-		}
+	file, err := newTune(rate)
+	if err != nil {
+		return err
 	}
-	file := clip(2, tuning)
 	if err := d.stream.Configure(bytes.NewReader(file.PCM), 0, file.Fmt, make([]byte, 1<<15)); err != nil {
 		return err
 	}
 	if err := d.stream.Poll(); err != nil {
 		return err
 	}
-	for id, src := range map[audio.SoundID]audio.Source{hum: clip(1, humming), shot: clip(1, bang), tune: &d.stream} {
+	for id, src := range map[audio.SoundID]audio.Source{hum: clip(humming), shot: clip(bang), tune: &d.stream} {
 		if err := p.Load(id, src); err != nil {
 			return err
 		}
 	}
 	return p.Start()
+}
+
+// newTune plays a tune into memory. A player would take the synth.Song itself just as well, and play it as it goes: here it
+// stands for a file.
+func newTune(rate uint32) (*audio.Clip, error) {
+	notes, err := synth.AppendScore(nil, rate, 0, "0.00 A3  0.25 C4  0.50 E4  0.75 G4  1.00 A4  1.25 G4  1.50 E4  1.75 C4  2.00")
+	if err != nil {
+		return nil, err
+	}
+	for i := range notes {
+		notes[i].String = uint8(i % 2) // Every note leans to one side.
+	}
+	wave := make([]float32, 1024)
+	synth.FillWave(wave, 1)
+	var keys instrument.Keys
+	if err := keys.Configure(rate, instrument.KeysConfig{Reeds: []instrument.Reed{{Wave: wave, Loud: 1}},
+		Fade: 78, Attack: 0.005, Release: 0.005, Gain: 0.3, Spread: 0.6}); err != nil {
+		return nil, err
+	}
+	var song synth.Song
+	if err := song.Configure(synth.SongConfig{Rate: rate, Frames: 2 * rate, Gain: 1, Tracks: []synth.Track{{Voice: &keys, Notes: notes}}}); err != nil {
+		return nil, err
+	}
+	pcm := make([]byte, song.Format().Size())
+	_, err = song.ReadPCM(pcm, 0)
+	return &audio.Clip{Fmt: song.Format(), PCM: pcm}, err
 }
 
 // Step submits what is heard at time t, in seconds, as a game does once per frame.

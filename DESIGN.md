@@ -68,7 +68,7 @@ The engine is split the way kui is (section 15):
 |---|---|---|---|
 | Leaf packages (`fix`, `rng`, `render/raster`) | One number family or algorithm over caller-owned memory, with no engine types | Never | Standard library |
 | Root package | Vocabulary only: handles, commands, events, the draw list, HAL and runtime interfaces, the error enum | Never | Standard library, leaf packages, geometry |
-| Heapless implementations (a `*2go`-style package; `lockstep`, `arena`, `grid`, `audio/mix`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
+| Heapless implementations (a `*2go`-style package; `lockstep`, `arena`, `grid`, `audio/mix`, `audio/synth`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
 | Runtime packages | The full engine: sim, view, renderer front end, scheduler | Never after `Configure` | Root, heapless tier |
 | Tools (`lockstep/audit`, `lockstep/locksteptest`) | What reads sim state by its type: layout checks, diffs, log replay, test twins | Freely; they use reflection | Any tier above |
 | `bindings` module (separate `go.mod`) | Adapters to third parties: wgpu-native, browser WebGPU, GLFW, DOM, oto, Web Audio, TinyGo display and input drivers | As the third party does | Root, the third party |
@@ -1195,6 +1195,18 @@ Lessons the engine copies wherever they apply:
 - **Law and fuzz tests** for every data structure, against a simple reference implementation, in the
   style of intrusive's `Check()` after every mutation and kui's widget laws.
 - **Allocation tests** (section 8).
+- **Cycles, not wall time,** where the processor's clock changes speed, as a desktop's power
+  setting makes it do up to 5 times. `perf_event_open` counts the user-space cycles and
+  instructions of a process and its children without privileges (`perf_event_paranoid` 2), and
+  `internal/cycles` wraps it. Benchmarks that call it report `cycles/` and `instr/` per op
+  natively, as `render/raster`'s do; the program `internal/cmd/cycles` counts a whole run, such as
+  node running a wasm benchmark, and two runs of different lengths give the cost of one op. On a
+  quiet machine two builds compared by cycles agree within about 2%, where by wall time the same
+  build swings 15% between runs. On a busy one, other programs sharing the core added up to 73% to
+  the cycles of the same run; its instructions did not move by 0.1%, so they decide what cycles
+  cannot.
+  Wasm is profiled with `node --cpu-prof` on the test binary, which gives the time per Go
+  function; `runtime/pprof` has no CPU profile in wasm.
 
 ## 19. Where we optimize and where we stay simple
 
@@ -1894,18 +1906,62 @@ revisit it. Changing one follows section 1 like any other change and updates its
 - **The overlay is an image.** `rendersoft.Screen.Overlay` takes a `raster.Image` the screen's size, so
   any painter, kui's software painter or a game's own, fills it, and only the rows that changed are
   uploaded. *Revisit when* a game's HUD is kui: kuiwgpu can paint it on the GPU, on the same device.
-- **The rasterizer, measured.** 768×432, 240 random triangles about a third of the screen on a side,
-  single-threaded, on the i5-12400F:
+- **The rasterizer, measured.** Single-threaded at 768×432 on the i5-12400F, in user-space
+  cycles (section 18). `Flat`, `Smooth` and `FlatNoDepth` fill 240 random triangles about a third
+  of the screen on a side. `Busy` is shaped as a busy indoor view of the zombies game: 8,800
+  triangles, 30% of them covering no pixel, 83% of the pixels in the 7% larger than 256, the
+  screen covered 3.5 times, 1.3 of which pass the depth test.
 
-  | Benchmark | Native, ns per pixel | wasm (node), ns per pixel |
+  | Benchmark | Native, before → after | Go wasm, before → after |
   |---|---|---|
-  | Flat colour, depth tested | 5.8–6.8 | 14.9–16.6 |
-  | Vertex colour, depth tested | 8.9–10.7 | 19.2–19.3 |
-  | Flat colour, no depth | 3.9–4.7 | 10.5–10.6 |
+  | Flat colour, depth tested, cycles per pixel | 21 → 17–18 | 59 → 48–52 |
+  | Vertex colour, depth tested, cycles per pixel | 31 → 25–29 | 73–79 → 63–68 |
+  | Flat colour, no depth, cycles per pixel | 13 → 13 | 44–45 → 38–43 |
+  | `Busy`, million cycles per frame | 24.3 → 20.5 | 59 → 45–49 |
 
-  An opaque fast path in `Image.Span`, skipping the blend when alpha is 255, measured no faster in
-  wasm, interleaved (15.05 against 15.56 ns, 15.37 against 15.47, 15.17 against 15.35), and was not
-  kept. *Revisit when* a profile names `Span`.
+  TinyGo's wasm runs `Busy` in 11 ms before and 7.3 ms after, 1.6 times as fast as Go's. Go's wasm
+  turns every signed 64-bit division into a call to `runtime.wasmDiv`, for MinInt64/−1, and its
+  calls are dear. Before, `Busy` spent 46% in `Smooth`'s per-pixel loop, 17% in `span`, which
+  divided three times per row, and 15% in `Flat`. Kept, each exact (a differential test against the
+  old rasterizer compared every pixel and depth of 4,000 random scenes, in bands and tiles):
+  - Rows walk each edge by a quotient and a remainder, with no division and no branch on the
+    carry. Branching made it 11% slower than dividing: the carry follows the slope, which no
+    predictor learns.
+  - `floorDiv` divides unsigned, one instruction in wasm: 3%.
+  - The depth test is a loop of its own over a chunk, and `Smooth` shades only the runs that
+    passed. 63% of zombies' depth tests fail. A chunk whose ends round inside the depth range
+    skips the clamps, and a hidden chunk makes no call to the Target.
+  - A shaded pixel is one 32-bit store, and loops are sliced so that the compiler drops their
+    bounds checks. These two and the clamp-free depth loop save 10% in wasm and 12% natively.
+  - `Reset` clears depth by doubling copies: 0.26 ms becomes 0.012 ms in wasm.
+
+  Measured and not kept: clamp-free shading (no change in wasm, 3% natively, for a second loop),
+  planes made at the first row with pixels (no change), one loop that finds runs while it
+  scans (9% slower), and `GOWASM=satconv,signext` (no change). An opaque fast path in
+  `Image.Span`, skipping the blend when alpha is 255, measured no faster in wasm, interleaved
+  (15.05 against 15.56 ns, 15.37 against 15.47, 15.17 against 15.35), and was not kept.
+
+  In zombies, its band as the Target and the same frozen fight, interleaved. Milliseconds per
+  frame, before → after; instructions in wasm repeat within 3%:
+
+  | | 432 lines, indoors | 432 lines, square | 720 lines, indoors | 720 lines, square |
+  |---|---|---|---|---|
+  | Paint benchmark, Go wasm | 14.1 → 8.9 | 7.9 → 6.2 | 31.6 → 20.8 | 17.8 → 12.9 |
+  | Paint benchmark, native | 5.3 → 3.7 | 3.2 → 2.5 | 12.0 → 8.2 | 7.3 → 5.9 |
+  | Chrome, rasterizer stage | 14.1–14.3 → 9.2–9.9 | 12.3–12.7 → 10.5–10.9 | 30.5–31.5 → 19.1–20.1 | 25.0–25.4 → 17.6–17.8 |
+  | Chrome, whole frame | 20.8–21.0 → 16.1–17.4 | 18.6–19.0 → 17.9 | 42.5–44.6 → 30.0–31.2 | 38.3–39.2 → 29.1–30.9 |
+
+  "Automatic" still settled at 216 lines in that heavy fight, at 12.7 and 10.9 ms where it had
+  ended at 15.0 and 15.1. *Revisit when* a profile names `Span`, a microcontroller profile names
+  int64 arithmetic, or Go's wasm gets threads.
+- **Games ship Go's wasm; TinyGo's is measured.** Zombies' web client builds with TinyGo 0.46
+  (`-target=wasm -opt=2 -no-debug`) without a changed line: 3.3 MB against 8.7 (1.3 against 2.5
+  gzipped). It joined a server and played, and its log replays clean. With the faster rasterizer
+  a frame takes 10.4–12.1 ms against 16.5–18.4 at 432 lines and 19.5–20.5 against 30.2–32.2 at
+  720 lines; the vertex stage 1.5 ms against 3.4. Its slowest twentieth of frames at 720 lines
+  spreads over 34–47 ms against 36–40, cause unknown, perhaps its collector. Not tried: sound,
+  WebGPU, long games, Firefox, Safari. *Revisit when* a game wants the frame time, after a look
+  at those slow frames.
 - **The `bindings` module replaces the engine with `../`.** The repository is not published, so
   `bindings/go.mod` requires the engine at the zero pseudo-version and replaces it with the parent
   directory. *Revisit when* the engine is published: require a real version and drop the replace.
@@ -1931,6 +1987,20 @@ revisit it. Changing one follows section 1 like any other change and updates its
   Linux with PulseAudio the adapter allocates about 2 small objects per read, 188 a second (3 KB),
   all inside oto and its driver. oto has one context per process, so `Stop` suspends it. *Revisit
   when* that garbage shows, or the two 30 ms buffers are heard as delay.
+- **Songs need not be stored.** `audio/synth` has the parts that vibrate, and `synth.Voice` is all that a `synth.Song`
+  knows of who plays, so a game brings voices of its own. `audio/synth/instrument` builds instruments from the parts: each has
+  methods for what hands do to a real one (`Guitar.Pluck`, `Keys.Press`, `Drum.Hit`, `Guiro.Scrape`), and `Play` reads a note and
+  calls them. Whether a song is played live or into memory is up to who holds it, not to its instruments or notes: it is an
+  `audio.Source` without a view, and `Song.Read` gives the same samples to who wants to keep or treat them. The first one, 44 s of three guitars, a drum and wind at 22 kHz, against the same made in advance:
+
+  | | Made in advance | Played |
+  |---|---|---|
+  | Before it can play | 0.25 s | 0.3 ms |
+  | Memory | 4 MB | 150 KB |
+  | While it plays, i5-12400F | A copy | 0.3% of a core |
+
+  A string costs about 8 ns a sample there, and a key with two waves 12. `soundweb` copies whole sounds, so in browsers it costs 0.4 s over the first 15 polls
+  and 8 MB all the same. Samples are floats: a processor without an FPU needs clips. *Revisit when* one of those shows.
 - **The browser mixes by default.** `soundweb` keeps mixing off the page's one thread, so a slow
   frame is not heard. It costs a second implementation of the voice rules (490 lines), a float copy
   of every sound, streams included, and about ten JavaScript calls per sound started. The Go mixer runs
