@@ -944,6 +944,10 @@ visible instance, never grown, overflow counted.
 - **A few mesh levels, a table per def**, read by every culling worker:
 
   ```go
+  type Size struct{ k, near float32; persp bool } // render: per camera and frame, a value.
+  func (c *Camera) Size(h int) Size                // h: the whole screen's height, not a band's.
+  func (s Size) Pixels(r, d float32) float32       // Radius r at view depth d, in pixels.
+
   type LOD struct {                 // render: 20 bytes, plain, filled at load (section 9).
   	Mesh      [MaxLevels]MeshID   // Most detailed first; MaxLevels = 4.
   	MinPixels [MaxLevels]uint16   // Level i draws while the radius covers at least this many pixels.
@@ -953,6 +957,12 @@ visible instance, never grown, overflow counted.
   }
   func (l *LOD) Pick(px float32) int // A level below Levels, Levels for the icon, -1 for nothing.
   ```
+
+  Depths below the camera's `Near` count as `Near`, so a sphere around the eye picks the most
+  detailed level rather than vanishing. The distance to the eye may stand in for the depth: it is
+  never less, and covers fewer pixels only towards the screen's edges. One level with `MinPixels`
+  0 draws that mesh at every size: a def without levels. The zero `LOD` draws nothing; the zero
+  `Size` covers no pixels.
 - **Icons in software are fixed-size masks** painted after the world, without depth: a
   `rendersoft.Atlas` of 8-bit coverage masks (caller-owned, may be flash), and `rendersoft.Sprites`,
   a store-per-frame list of 8-byte sprites projected from the icon passes (`Project`) and painted
@@ -2187,16 +2197,26 @@ revisit it. Changing one follows section 1 like any other change and updates its
   costs 15 µs a frame in wasm and 3.3 µs natively with 12 bands, with no allocation. In 240
   simulated machines the measured split changed the picked size in 142, settling in one step
   instead of up to six. Its numbers also showed a limit of timing on a desktop set to save power:
-  as frames get cheaper the clock slows, and at 216 lines its vertex stage took more than twice
-  as long as at 720, so no model of fixed plus per-pixel time holds there, whoever measures it.
-  That is the game's to handle, as a browser has no cycle counter. *Revisit when* the engine runs
+  when cheap frames leave the processor idle, its clock slows. Paced at 60 Hz, its vertex stage
+  took 6 to 16 ms at 216 lines against 3 to 5 at 720; paced as on a 144 Hz screen it held at
+  3.3 ms at 216 lines, and fixed plus per-pixel time held. Since v204 it aims at 40 frames a
+  second, a whole number of refreshes, and judges the median frame from the ring: judged by a
+  smoothed mean, the picked size chased the clock between 216 and 900 lines. The clock is the
+  game's to handle, as a browser has no cycle counter. *Revisit when* the engine runs
   a stage on workers that needs a time per worker (Recoil's thread barcode), or a game wants a
   profiler such as Tracy.
 - **Levels of detail are chosen by pixels covered.** One float division per instance, and the
   levels follow the resolution: zombies' "Automatic" picks between 216 and 1080 lines, and at 216
-  a far mesh comes five times as near. Four mesh levels at most, 20 bytes a def. Not built yet: no
-  game needs icons, and zombies' far sandbags are its one level. *Revisit when* a game needs icons
-  that keep their size in the world, as Recoil's default does, or more than four levels.
+  a far mesh comes five times as near. Four mesh levels at most, 20 bytes a def. `Size` and `LOD`
+  are built; icons (`Sprites`, `Atlas`, `Mask`) are not, as no game needs them. Choosing one of two
+  meshes from the view depth costs, per instance, against the squared-distance cutoff zombies uses
+  for its far sandbags: 9.3 cycles and 45 instructions against 5.4 and 14 on the i5-12400F, 63 and
+  243 against 27 and 62 in Go's wasm, 16 and 56 against 5 and 11 under TinyGo; at ten thousand
+  instances, 0.4 Mcycles a frame in wasm. Go's `max` on floats costs 9 instructions for NaN and
+  −0, so `Pixels` compares instead (4 instructions and 1.5 cycles fewer); comparing levels as
+  integers saved nothing. No hysteresis: an instance at a level's edge may switch back and forth
+  as the camera moves. *Revisit when* a game needs icons that keep their size in the world, as
+  Recoil's default does, more than four levels, or hysteresis against popping.
 - **Assets: one pack format, views when addressable, sim kinds in the content hash.** Not built
   yet: zombies makes its meshes and sounds in code and embeds its maps as text. Designed to cost
   48 bytes for a `Pack`, a binary search per name at load, and one validation pass per decoded
