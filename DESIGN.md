@@ -66,7 +66,7 @@ The engine is split the way kui is (section 15):
 
 | Tier | Holds | Allocates | Depends on |
 |---|---|---|---|
-| Leaf packages (`fix`, `rng`, `render/raster`) | One number family or algorithm over caller-owned memory, with no engine types | Never | Standard library |
+| Leaf packages (`fix`, `rng`, `render/raster`, `profile`) | One number family or algorithm over caller-owned memory, with no engine types | Never | Standard library |
 | Root package | Vocabulary only: handles, commands, events, the draw list, HAL and runtime interfaces, the error enum | Never | Standard library, leaf packages, geometry |
 | Heapless implementations (a `*2go`-style package; `lockstep`, `arena`, `grid`, `audio/mix`, `audio/synth`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
 | Runtime packages | The full engine: sim, view, renderer front end, scheduler | Never after `Configure` | Root, heapless tier |
@@ -733,60 +733,91 @@ package script
 // ID names a script. 0 is the null script: it runs nothing and never fails.
 type ID uint16
 
+// Script is one program over the game's context C: whatever the game hands its scripts to read
+// the world and push commands. The engine has no world type and no event type (both are the
+// game's, section 24), so the seam is generic over C. Every method but Run runs at load only.
+type Script[C any] interface {
+	// Info returns what the runner needs to schedule the script. A value: no ownership.
+	Info() Info
+	// AppendName appends the script's name to dst and returns it. The caller owns dst.
+	AppendName(dst []byte) []byte
+	// Sum returns what defines its behaviour: a hash of its bytecode or WASM module, or a
+	// version that compiled Go raises when it changes.
+	Sum() uint32
+	// Run runs the instances in batch, which are due this tick. batch and words are the runner's
+	// and valid only during the call. It reads the world through c, writes only its instances'
+	// words and their Wake, and pushes commands through c, which the sim applies after the
+	// script phase.
+	Run(c C, batch []Instance, words []uint32)
+}
+
 // Runtime hosts scripts, sandboxes them and swaps their code. It owns all script code, names and
 // coroutine stacks, reserved by its concrete Configure. Nothing here allocates.
-type Runtime interface {
+type Runtime[C any] interface {
 	// NumScripts returns one past the highest valid ID.
 	NumScripts() int
 	// Script returns the script for id. IDs are stable per name across Reload; the ID of a
 	// removed script resolves to the null script.
-	Script(id ID) Script
-	// Reload re-reads the source given to Configure. Called by the engine between ticks only.
-	// All or nothing: on error the old scripts keep running. Reuses Configure's memory.
+	Script(id ID) Script[C]
+	// Reload re-reads the source given to Configure, between ticks only. All or nothing: on error
+	// the old scripts keep running. Reuses Configure's memory.
 	Reload() error
 	// Caps reports what this runtime supports.
 	Caps() Caps
+	// Sum combines every script's Sum: it goes into lockstep.Header.Content.
+	Sum() uint32
 }
 
-// Script is one program. Every method but Run is called at load and reload only.
-type Script interface {
-	// Info returns what the engine needs to schedule the script: subscribed events, update
-	// period, state words per instance, whether it uses coroutines. A value: no ownership.
-	Info() Info
-	// AppendName appends the script's name to dst and returns it. The caller owns dst.
-	AppendName(dst []byte) []byte
-	// WriteHash writes the bytes that define the script's behaviour: bytecode, a WASM module,
-	// or a build version for compiled Go. The engine owns h and picks the algorithm.
-	WriteHash(h hash.Hash)
-	// Run runs every instance in batch. batch and each instance's state are engine-owned and
-	// valid only during the call. The script reads the world and appends commands through c only.
-	Run(c *Ctx, batch []Instance)
+// Info is what the runner needs to schedule a script.
+type Info struct {
+	Events uint64 // Event kinds of the game's that wake it, bit k for kind k: Recoil's watch masks.
+	Period uint16 // Ticks between slow updates, staggered across instances; 0 for none.
+	Words  uint16 // State words per instance.
 }
 
-// Instance is one entity running one script. It lives in the engine's pointer-free sim arena.
+// Instance is one entity running one script: 20 bytes, plain. It lives in the sim state, in an
+// array the game declares at its own capacity, so it is summed, saved and replayed, and it
+// survives a reload.
 type Instance struct {
-	Self   Handle // the entity
+	Self   intrusive.Ref // The entity: a handle, never a pointer or a func value.
 	Script ID
-	State  Span   // words in the engine's state arena; survive reload, snapshot and replay.
-	Events Span   // this tick's events for the instance, in the tick event buffer.
-	Wake   uint32 // tick at which a sleeping coroutine resumes; 0 if not sleeping.
-	Co     uint16 // coroutine slot in the runtime; 0 if none.
+	Flags  uint16 // Bit 0: an event is pending this tick.
+	State  uint32 // First of its Info.Words words in the state's word array.
+	Wake   uint32 // Tick at which a sleeper resumes; 0 if not sleeping.
 }
+
+// Runner runs a tick's scripts. It is outside the state and attaches to the state's arrays at the
+// start of every tick, in O(1), as a LAOT view does. Configure makes its batch scratch.
+type Runner[C any] struct{ /* runtime, attached arrays, batch scratch, fault count */ }
+
+func (r *Runner[C]) Configure(rt Runtime[C], cfg RunnerConfig) error
+func (r *Runner[C]) Attach(inst []Instance, words []uint32)        // The state's arrays, each tick.
+func (r *Runner[C]) Spawn(self intrusive.Ref, id ID) (int, error)   // ErrCapacity when full.
+func (r *Runner[C]) Kill(i int)                                     // Freed at the end of the tick.
+func (r *Runner[C]) Wants(i int, kind uint8) bool                   // Subscribed to the event kind.
+func (r *Runner[C]) Mark(i int)                                     // Due this tick: it has an event.
+func (r *Runner[C]) Step(tick uint32, c C)                          // Each script once, in ID order.
+func (r *Runner[C]) Time(clock func() int64, cost []uint32)         // Optional: clock units per script's Run.
+func (r *Runner[C]) Faults() int
 
 type Caps uint8
 
 const (
 	CapHotReload  Caps = 1 << iota // Reload can change code.
-	CapCoroutines                  // scripts may sleep and wait inside Run.
-	CapSnapshot                    // coroutine state can be saved and restored as data.
+	CapCoroutines                  // Scripts may sleep and wait inside Run.
+	CapSnapshot                    // Coroutine state can be saved and restored as data.
 )
 ```
+
+`script/scriptgo` is the compiled-Go runtime: `Funcs[C]` configured with a slice of
+`Entry[C]{Name, Version, Info, Run}` that the game owns, one per ID, entry 0 the null script. A
+game rule in BAR's style, one system over every unit, is a script with a single instance.
 
 Rules and reasons:
 
 - **Entities store a script `ID`, never a func value.** A func value is a pointer: it would make the
   arena visible to the GC, and it cannot be saved, replayed or sent to a peer.
-- **Scripts do not write the world.** They read through `Ctx`, write their own `State`, and append
+- **Scripts do not write the world.** They read through the game's context, write their own words, and append
   commands the engine applies after the script phase in canonical order (gather/apply). The order
   scripts run in within a tick cannot change results, scripts can later run in parallel, and the
   sandbox has a small surface.
@@ -796,22 +827,24 @@ Rules and reasons:
   a lot for VM and WASM entry costs; BAR's guide warns that every engine call from Lua has overhead.
 - **Hot math stays in the engine.** Scripts run at event and slow-update granularity. Per-tick,
   per-entity math belongs to engine systems that switch on kind over arrays.
-- **Ownership.** The runtime owns code, names and coroutine stacks. The engine owns instances, the
-  state arena, the batch, event and command buffers (tick scratch, fixed capacity: a full command
-  buffer makes `Push` return false and is counted), and the hasher.
+- **Ownership.** The runtime owns code, names and coroutine stacks. The sim state owns instances
+  and their words. The runner owns its batch scratch. The game owns its context, events and the
+  command buffer scripts push into (tick scratch, fixed capacity: a full buffer makes `Push` return
+  false and is counted).
 - **Hashes are sync data.** The combined script hash goes into the game-start handshake, replay
   headers and desync reports. Per-script hashes tell a reload which scripts changed.
 - **Several runtimes compose** through a `script.Mux` that implements `Runtime`, in the style of
   lneto's `udp.Mux`; the high bits of an `ID` pick the runtime.
 - **Budgets are deterministic** (instructions), never time. A compiled-Go script that panics is
-  recovered per `Run`; its instance falls back to the null script and the fault is logged.
+  recovered per `Run`; that script's instances fall back to the null script and `Faults` counts
+  it, as BAR's `GameFrame` goes on past a failing gadget.
 
 **Coroutines and state machines.** The compiled-Go runtime offers two ways to write a script:
 
-- *Batch / state machine*: `func(c *Ctx, batch []Instance)`. Fastest, fully serializable, can run in
-  parallel.
-- *Coroutine*: `func(co *Co, self Instance)` with `co.Sleep(ticks) bool` and
-  `co.Wait(mask) (Event, bool)`; false means the coroutine was cancelled and must return now.
+- *Batch / state machine*: `func(c C, batch []Instance, words []uint32)`. Fastest, fully
+  serializable, can run in parallel.
+- *Coroutine*: `func(co *Co[C], self Instance)` with `co.Sleep(ticks) bool` and
+  `co.Wait(kinds uint64) (kind uint8, ok bool)`; false means the coroutine was cancelled and must return now.
   Coroutines are a fixed pool of `MaxCoroutines` goroutine-backed workers created at `Configure` with
   `iter.Pull`, which hands control over directly without the scheduler, much more cheaply than
   channels, with exactly one side running at a time, so it stays deterministic. Workers are reused;
@@ -897,7 +930,36 @@ visible instance, never grown, overflow counted.
   per slot. Cost: scratch as large as the list (8 B per item), 64 B per chunk, 120 B per worker,
   and 48 B per chunk and worker.
 - **Distant entities become icons**, which is the single largest level-of-detail win for top-down
-  games.
+  games. Recoil deprecated mesh levels (`Recoil: rts/Rendering/Common/ModelDrawerData.cpp`) and kept
+  icons: a type per def with an atlas rectangle, a size and a draw order, switched per unit per
+  frame in parallel chunks, drawn after the world in team colour (`rts/Rendering/IconHandler.h`,
+  `rts/Rendering/Units/UnitDrawer.cpp`).
+- **Choosing a level is culling.** The `Culler` already picks each instance's key. A level of detail
+  is another mesh in it; an icon is an item in an icon pass whose mesh field names the icon and
+  whose material field names a palette entry, such as the team colour. No second list, no second
+  cull. Icon passes order icons by tier, as Recoil's draw orders do (structures, ground, air).
+- **Measured in pixels covered**, not distance: `Camera.Size(h).Pixels(radius, depth)`. At a lower
+  resolution, far meshes and icons come sooner, where the software backend needs the saving.
+  Recoil offers this as `UnitIconsAsUI`; its default is distance with a factor per icon.
+- **A few mesh levels, a table per def**, read by every culling worker:
+
+  ```go
+  type LOD struct {                 // render: 20 bytes, plain, filled at load (section 9).
+  	Mesh      [MaxLevels]MeshID   // Most detailed first; MaxLevels = 4.
+  	MinPixels [MaxLevels]uint16   // Level i draws while the radius covers at least this many pixels.
+  	Levels    uint8
+  	HasIcon   uint8               // Below the last level: the icon, or nothing.
+  	Icon      IconID              // The game's, as MeshIDs are.
+  }
+  func (l *LOD) Pick(px float32) int // A level below Levels, Levels for the icon, -1 for nothing.
+  ```
+- **Icons in software are fixed-size masks** painted after the world, without depth: a
+  `rendersoft.Atlas` of 8-bit coverage masks (caller-owned, may be flash), and `rendersoft.Sprites`,
+  a store-per-frame list of 8-byte sprites projected from the icon passes (`Project`) and painted
+  per band (`Paint`) through `raster.Rasterizer.Mask`, a span per mask row. `rendersoft.Config`
+  gains `Passes`, the passes a stage draws as meshes, zero for all. Recoil's default grows icons
+  with the square root of distance; masks do not scale cheaply in software, and the WebGPU backend
+  can do it with instanced quads from the same items.
 - Visibility for the local player (line of sight) is part of culling: unseen entities are never
   drawn.
 
@@ -1073,6 +1135,78 @@ Lessons the engine copies wherever they apply:
 - **Precompute at load whatever hot code reads**, into flat per-def tables (section 9).
 - **Streaming is non-blocking** and polled by the host loop, like kui's `AsyncLister`: the host
   decides whether I/O runs in goroutines, a thread or a DMA interrupt.
+- **IDs are the game's.** `render.MeshID` and `audio.SoundID` index tables the game owns. The
+  asset layer fills them; it keeps no registry and no ID type of its own. Recoil numbers defs by
+  their place in a vector too (`Recoil: rts/Sim/Units/UnitDefHandler.h`).
+- **One archive format, the pack**, where Recoil reads zip, 7z, directories and pools through a
+  virtual file system for a lobby of maps and mods (`rts/System/FileSystem/VFSHandler.h`): a
+  header, a directory of 32-byte entries sorted by name, and aligned data.
+- **A view when the bytes are addressable, a copy otherwise**, as `audio.Source` does. A pack in
+  memory (`go:embed`, flash, a whole fetched file) gives views; one in a file or behind HTTP is read
+  with a `Loader` into memory the caller gives, in keyed loads started, peeked and popped as
+  lneto's pings are.
+- **Decoders live beside their types and validate** whatever a hot loop later indexes, such as
+  vertex indices against the vertex count: bad bytes give `ErrFormat`, never a panic.
+- **The content hash covers what the sim reads**: defs, maps and scripts, for
+  `lockstep.Header.Content`. Recoil hashes every file of an archive and checks it at game start
+  (`rts/System/FileSystem/ArchiveScanner.cpp`); a game that wants that strictness when a peer
+  joins compares the sum over every kind.
+
+```go
+package asset
+
+type Name [16]byte // Zero padded; NameOf(s string) (Name, bool) for the game's constant names.
+type Kind uint8    // KindBlob, KindDefs, KindMap, KindScript (sim); KindMesh, KindPCM, KindMask, KindImage (view).
+type Kinds uint32  // A set of kinds; SimKinds is defs, maps and scripts.
+
+// Entry is one asset in a pack's directory: 32 bytes, plain.
+type Entry struct {
+	Name    Name
+	Kind    Kind
+	Version uint8  // Of the kind's format.
+	Align   uint8  // log2 of the alignment its decoder needs.
+	_       uint8
+	Off     uint32 // From the start of the data.
+	Size    uint32
+	Sum     uint32 // Of the bytes; checked when a Loader reads them.
+}
+
+// Pack reads a pack held in memory, keeping b: views alias it, so it must not change.
+type Pack struct{ /* directory and data, aliasing b */ }
+
+func (p *Pack) Reset(b []byte) error            // Checks the directory; no copy.
+func (p *Pack) Find(n Name) (i int, ok bool)    // Binary search.
+func (p *Pack) Entry(i int) Entry
+func (p *Pack) View(i int) []byte               // Aliases the pack.
+func (p *Pack) Sum(kinds Kinds) uint32          // Sum(SimKinds) is lockstep.Header.Content.
+
+// Loader reads a pack that is not in memory: reads run inside work given to run, as kui's
+// AsyncLister's do. The directory goes into dir, the caller's.
+type Loader struct{ /* run, src, dir, load slots */ }
+
+func (l *Loader) Configure(run func(work func()), src io.ReaderAt, dir []Entry, cfg LoaderConfig) error
+func (l *Loader) LoadStart(i int, dst []byte) (key uint32, err error) // dst is the caller's until LoadPop.
+func (l *Loader) LoadPeek(key uint32) (done, ok bool)
+func (l *Loader) LoadPop(key uint32) ([]byte, error)                  // ErrChecksum if the sum differs.
+
+// Arena hands out aligned pieces of one buffer, freed all at once or back to a mark: a level's
+// assets live until the next level.
+type Arena struct{ /* buf, used */ }
+
+func (a *Arena) Reset(buf []byte)
+func (a *Arena) Take(n int, align uint8) ([]byte, bool)
+func (a *Arena) Mark() int
+func (a *Arena) Release(mark int)
+
+// Records views b as defs of a plain type T, without copying.
+func Records[T any](b []byte) ([]T, error)
+```
+
+Decoders: `rendersoft.DecodeMesh(b []byte, maxVertices int) (Mesh, error)` and
+`audio.DecodeClip(b []byte) (Clip, error)`, both views of `b`. A tool, `asset/cmd/pack`, builds a
+pack from a manifest of `name kind file` lines; it is written when a game has files to pack. A game
+that makes its assets in code, as zombies does, uses none of this, and its content hash covers what
+its sim reads.
 
 ## 17. Networking, replays and saves
 
@@ -1183,9 +1317,29 @@ Lessons the engine copies wherever they apply:
 
 ## 18. Profiling and testing
 
-- **Timers are an enum**, named with `stringer`, recorded into a per-tick ring. No strings or
-  allocation at run time. Recoil names every phase (`SCOPED_TIMER("Sim::Unit::MoveType")`) and
-  reports sim, update and draw as separate buckets; we keep the same buckets.
+- **Timers are an enum, kept in a ring of frames.** Package `profile` (a leaf): a `Probe` is one
+  number per frame, the time spent in a stage or a count; a `profile.Ring` keeps the last frames
+  as rows of `uint32`, a cell per probe, in a buffer the caller gives (`Reset`) or `Allocate` makes
+  once. No strings or allocation at run time. Recoil names every phase
+  (`SCOPED_TIMER("Sim::Unit::MoveType")`), keeps 128 frames per timer and reports sim, update and
+  draw as separate buckets (`Recoil: rts/System/TimeProfiler.h`); we keep the buckets as the
+  engine's probes, below `ProbeGame`, and a game numbers its own from there.
+
+  ```go
+  prof.Allocate(nil, 128, int(ProbeLast)) // nil clock: nanoseconds. 128 × 24 × 4 B = 12 KiB.
+  prof.Begin()                             // Ends the last frame, writing ProbeFrame.
+  s := prof.Start(profile.ProbePaint)      // A Span is a value: no allocation, any nesting.
+  paint()
+  prof.Stop(s)
+  prof.Add(ProbeTris, uint32(n))           // A count.
+  paint := prof.Summarize(profile.ProbePaint, scratch[:60]) // Min, median, max, mean of 60 frames.
+  line = paint.AppendText(line[:0], "paint", 1e6)            // "paint 9.4 12.0", milliseconds.
+  ```
+
+  The host times around the engine calls it makes, as it owns the loop (section 4); engine
+  packages do not import `profile`. The clock is the host's: a fake one in tests, cycles from
+  `internal/cycles` in a benchmark. A headless run that begins a row per tick has a ring of ticks:
+  the median and worst tick of a replay benchmark, and later the load meter's input (section 24).
 - **Counters** for every capacity overflow and every rate limit hit, shown in an in-game overlay
   drawn with kui.
 - **Budget assertions** in benchmarks: a tick over budget at the design point fails CI.
@@ -1934,10 +2088,19 @@ revisit it. Changing one follows section 1 like any other change and updates its
   - A shaded pixel is one 32-bit store, and loops are sliced so that the compiler drops their
     bounds checks. These two and the clamp-free depth loop save 10% in wasm and 12% natively.
   - `Reset` clears depth by doubling copies: 0.26 ms becomes 0.012 ms in wasm.
+  - Found later by the session that attributes zombies' picture, whose level is 45 to 65% of a
+    frame at 720 lines, nearly all in `Smooth`: a chunk whose every pixel passes is one run, with
+    no scan for runs, and a run whose colours round inside [0, 255] at both ends is shaded without
+    clamps. Zombies' hall went from 109.7 to 82.7 million instructions. Here, both together and
+    each alone, instructions per pixel of `Smooth` natively: 135.7 before, 128.8 with the one run,
+    124.0 with unclamped shading, 117.1 with both. In Go wasm `Smooth` goes from 22.6–23.2 to
+    20.3–21.1 million cycles a frame and `Busy` from 186.6 to 180.9 million instructions; TinyGo
+    natively, 10% fewer instructions for `Smooth`, 3.5% for `Busy`. Unclamped shading alone had
+    shown no gain in wasm by wall time, the reason it was dropped at first; counted, it saves
+    instructions everywhere.
 
-  Measured and not kept: clamp-free shading (no change in wasm, 3% natively, for a second loop),
-  planes made at the first row with pixels (no change), one loop that finds runs while it
-  scans (9% slower), and `GOWASM=satconv,signext` (no change). An opaque fast path in
+  Measured and not kept: planes made at the first row with pixels (no change), one loop that finds
+  runs while it scans (9% slower), and `GOWASM=satconv,signext` (no change). An opaque fast path in
   `Image.Span`, skipping the blend when alpha is 255, measured no faster in wasm, interleaved
   (15.05 against 15.56 ns, 15.37 against 15.47, 15.17 against 15.35), and was not kept.
 
@@ -2012,3 +2175,35 @@ revisit it. Changing one follows section 1 like any other change and updates its
 - **Script coroutines on microcontrollers.** The compiled-Go coroutine runtime (section 13.3)
   relies on `iter.Pull`, not yet verified under TinyGo. *Revisit* before a microcontroller game
   uses coroutine scripts.
+- **Profile rings are rows of `uint32`.** A cell per probe per frame: 128 frames of 24 probes take
+  12 KiB, 16 of 16 on a microcontroller 1 KiB. A cell holds 4.3 s of nanoseconds and saturates past
+  it. `Start` and `Stop` read the clock twice: 172 cycles with the default clock (`time.Since`) on
+  the i5-12400F, no allocation. In wasm `performance.now` resolves 5 to 100 µs, enough for stages
+  of milliseconds; microsecond work is counted or measured in cycles. A summary sorts a copy into
+  the caller's scratch for the median, where Recoil keeps a percentage over 500 ms windows and a
+  peak it halves every 6 s. Zombies (v203) times its stages with it, shows median and worst in its
+  overlay, and splits its automatic resolution's cost into fixed and per-pixel time measured on the
+  player's machine; it needed `Reset` with its own array, `Add`, `Summarize` and `AppendText`, and
+  costs 15 µs a frame in wasm and 3.3 µs natively with 12 bands, with no allocation. In 240
+  simulated machines the measured split changed the picked size in 142, settling in one step
+  instead of up to six. Its numbers also showed a limit of timing on a desktop set to save power:
+  as frames get cheaper the clock slows, and at 216 lines its vertex stage took more than twice
+  as long as at 720, so no model of fixed plus per-pixel time holds there, whoever measures it.
+  That is the game's to handle, as a browser has no cycle counter. *Revisit when* the engine runs
+  a stage on workers that needs a time per worker (Recoil's thread barcode), or a game wants a
+  profiler such as Tracy.
+- **Levels of detail are chosen by pixels covered.** One float division per instance, and the
+  levels follow the resolution: zombies' "Automatic" picks between 216 and 1080 lines, and at 216
+  a far mesh comes five times as near. Four mesh levels at most, 20 bytes a def. Not built yet: no
+  game needs icons, and zombies' far sandbags are its one level. *Revisit when* a game needs icons
+  that keep their size in the world, as Recoil's default does, or more than four levels.
+- **Assets: one pack format, views when addressable, sim kinds in the content hash.** Not built
+  yet: zombies makes its meshes and sounds in code and embeds its maps as text. Designed to cost
+  48 bytes for a `Pack`, a binary search per name at load, and one validation pass per decoded
+  asset. *Revisit when* a game ships files, or needs compression, or a modding layer (Recoil's
+  VFS sections and dependencies).
+- **Scripts are generic over the game's context.** The engine has no world type and no event type,
+  so `script.Script[C]` takes whatever the game hands it, as tlsauto knows no payload. An
+  `Instance` is 20 bytes in the state. Not built yet: zombies' rules are `switch`es over its own
+  arrays, and its bots make controls, as players do, so they are not scripts. *Revisit when* a game
+  wants rules written apart from its sim, or an interpreting runtime for hot reload.

@@ -534,6 +534,39 @@ func TestDepthClamp(t *testing.T) {
 	}
 }
 
+// TestShadeClamp checks the colours of a run, rounded to the nearest and clamped to [0, 255],
+// whether the run takes the loop without clamps or the one with.
+func TestShadeClamp(t *testing.T) {
+	const unit = 1 << attrBits // A colour step in plane units.
+	tests := []struct {
+		name           string
+		rv, rx, gv, gx int64 // Red and green at the first pixel, and their steps to the next. Blue is 0.
+		want           [3][4]uint8
+	}{
+		{name: "inside", rv: 10 * unit, rx: unit,
+			want: [3][4]uint8{{10, 0, 0, 255}, {11, 0, 0, 255}, {12, 0, 0, 255}}},
+		{name: "rounds up from half", rv: 10*unit + unit/2,
+			want: [3][4]uint8{{11, 0, 0, 255}, {11, 0, 0, 255}, {11, 0, 0, 255}}},
+		{name: "rounds to 255", rv: 255*unit - unit/2,
+			want: [3][4]uint8{{255, 0, 0, 255}, {255, 0, 0, 255}, {255, 0, 0, 255}}},
+		{name: "rounds past 255", rv: 255*unit + unit/2,
+			want: [3][4]uint8{{255, 0, 0, 255}, {255, 0, 0, 255}, {255, 0, 0, 255}}},
+		{name: "climbs past 255", gv: 254 * unit, gx: unit,
+			want: [3][4]uint8{{0, 254, 0, 255}, {0, 255, 0, 255}, {0, 255, 0, 255}}},
+		{name: "below zero", rv: -unit, rx: unit,
+			want: [3][4]uint8{{0, 0, 0, 255}, {0, 0, 0, 255}, {1, 0, 0, 255}}},
+	}
+	for _, tt := range tests {
+		var rgba [12]byte
+		shade(rgba[:], tt.rv, tt.gv, 0, tt.rx, tt.gx, 0)
+		for i, want := range tt.want {
+			if got := [4]uint8(rgba[4*i:]); got != want {
+				t.Errorf("%s: pixel %d is %v, want %v", tt.name, i, got, want)
+			}
+		}
+	}
+}
+
 func TestAllocs(t *testing.T) {
 	const w, h = 64, 16
 	dst := newCanvas(w, h)

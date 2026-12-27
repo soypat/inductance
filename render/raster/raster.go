@@ -177,7 +177,14 @@ func (r *Rasterizer) Smooth(a, b, c Vertex) {
 			cov := r.full[:m]
 			if depth != nil {
 				cov = r.cov[:m]
-				if depthTest(depth[i:], cov, zv+z.gx*int64(i), z.gx) == 0 {
+				passed := depthTest(depth[i:], cov, zv+z.gx*int64(i), z.gx)
+				if passed == 0 {
+					continue
+				}
+				if passed == m { // Nothing hides any of it: one run.
+					rgba := r.rgba[:4*m]
+					shade(rgba, rv+pr.gx*int64(i), gv+pg.gx*int64(i), bv+pb.gx*int64(i), pr.gx, pg.gx, pb.gx)
+					r.dst.Pixels(ly, lx+i, rgba)
 					continue
 				}
 			}
@@ -238,6 +245,17 @@ func depthTest(depth []uint16, cov []uint8, zv, gx int64) (passed int) {
 // shade writes the opaque colours of the len(rgba)/4 pixels of a run, the first at plane values
 // rv, gv and bv and each next by the gradients rx, gx and bx.
 func shade(rgba []byte, rv, gv, bv, rx, gx, bx int64) {
+	const half = 1 << (attrBits - 1)
+	last := int64(len(rgba)/4 - 1)
+	if (uint64(rv+half)|uint64(rv+rx*last+half)|uint64(gv+half)|uint64(gv+gx*last+half)|uint64(bv+half)|uint64(bv+bx*last+half))>>attrBits <= 255 {
+		// Both ends of every colour round into its range, so all between do: no clamps.
+		rv, gv, bv = rv+half, gv+half, bv+half
+		for p := rgba; len(p) >= 4; p = p[4:] {
+			binary.LittleEndian.PutUint32(p, uint32(rv>>attrBits)|uint32(gv>>attrBits)<<8|uint32(bv>>attrBits)<<16|255<<24)
+			rv, gv, bv = rv+rx, gv+gx, bv+bx
+		}
+		return
+	}
 	for p := rgba; len(p) >= 4; p = p[4:] {
 		binary.LittleEndian.PutUint32(p, uint32(attr(rv, 255))|uint32(attr(gv, 255))<<8|uint32(attr(bv, 255))<<16|255<<24)
 		rv, gv, bv = rv+rx, gv+gx, bv+bx
