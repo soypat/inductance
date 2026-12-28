@@ -66,7 +66,7 @@ The engine is split the way kui is (section 15):
 
 | Tier | Holds | Allocates | Depends on |
 |---|---|---|---|
-| Leaf packages (`fix`, `rng`, `render/raster`, `profile`, `physics`, `physics/projectile`) | One number family, algorithm or body of physical laws over caller-owned memory, with no engine types | Never | Standard library, lower leaf packages |
+| Leaf packages (`fix`, `rng`, `render/raster`, `profile`, `physics` and its packages) | One number family, algorithm or body of physical laws over caller-owned memory, with no engine types | Never | Standard library, lower leaf packages |
 | Root package | Vocabulary only: handles, commands, events, the draw list, HAL and runtime interfaces, the error enum | Never | Standard library, leaf packages, geometry |
 | Heapless implementations (a `*2go`-style package; `lockstep`, `arena`, `grid`, `audio/mix`, `audio/synth`, `ui`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
 | Runtime packages (`render/rendersoft`, `ui/uisoft`) | The full engine: sim, view, renderer front end, scheduler | Never after `Configure` | Root, heapless tier |
@@ -87,8 +87,9 @@ Rules:
 - Each tier is testable alone, from the bottom up (AGENTS.MD tiers). A heapless implementation is
   the reference that fancier ones are fuzzed against.
 - Leaf packages sit below every tier, like lneto's protocol packages: anything may import them, and
-  they import only other leaf packages, without cycles (`physics` builds on `fix`, and
-  `physics/projectile` on both). Fixed-point numbers live in `fix`, not in the root package.
+  they import only other leaf packages, without cycles (`physics` builds on `fix`;
+  `physics/materialconst` and `physics/projectile` on both). Fixed-point numbers live in `fix`, not
+  in the root package.
 - Errors are `inductance.Error`, a small `uint8` enum of constants named by a `stringer` table, so
   they never allocate, as in kui and lneto: `ErrConfig`, `ErrCapacity`, `ErrBound`, `ErrFormat`,
   `ErrVersion`, `ErrChecksum`, and more as subsystems need them. Leaf packages keep their own
@@ -2016,25 +2017,28 @@ revisit it. Changing one follows section 1 like any other change and updates its
   Worlds larger than a window need a field per sector with portals between them, as Supreme
   Commander 2 does. *Revisit when* the chunk tier is built.
 - **Physics is laws, not a game.** `physics` holds units and the laws between them: energy,
-  momentum, drag, blast scaling, materials. `physics/projectile` holds rounds, their filler and
-  fragments, flight with drop and drag, and the plates that stop them. Neither knows health,
-  classes or stagger: a game turns energy and what passed a plate into those (zombies'
-  `shooter`). A collision there is only what two bodies exchange (`Stick`, the inelastic one);
-  finding who hits whom stays in the sim and `grid`. Recoil has none of it: a weapon deals one
+  momentum, weight, turning (inertia, angular momentum, centripetal force), drag, blast scaling,
+  materials. `physics/projectile` holds rounds, their filler and fragments, flight with drop and
+  drag, and the plates that stop them. `physics/materialconst` holds what is known of real
+  materials: data sheets of solids, and the densities of air and water and the speed of sound in
+  air. None knows health, classes or stagger: a game turns energy and what passed a plate into those
+  (zombies' `shooter`). A collision there is only what two bodies exchange (`Stick`, the inelastic
+  one); finding who hits whom stays in the sim and `grid`. Recoil has none of it: a weapon deals one
   damage per armour class, and its projectiles fall with gravity and feel no drag. Measured by
-  zombies on the i5-12400F, wall time: `Flight.Step` 68 ns, `Drop` 14 ns, `Behind` 8 ns.
-  *Revisit when* a second game uses them: what only one game uses goes back to it.
+  zombies on the i5-12400F, wall time: `Flight.Step` 68 ns, `Drop` 14 ns, `Behind` 8 ns. *Revisit
+  when* a second game uses them: what only one game uses goes back to it.
 - **Data sheets in small integer units, motion in `fix.Q`.** Named types: `Mass` (mg, `int32`),
-  `Length` (µm), `Area` (µm²), `Energy` (mJ, `int64`), `Density` (g/m³), `Areal` (g/m²). Speeds,
-  distances and momentum are `fix.Q` in m/s, m and N·s, as they come from the sim and go back to
-  it. *Revisit when* something heavier than 2 t or longer than 2 km needs a data sheet.
-- **Float64 only in `physics.Material` and `projectile.Armour`.** They work out armour limits from
-  material properties; a game writes the results down as integers, and a test compares them
-  within 3%. A lockstep sim must not call them: the Go spec lets a compiler fuse `x*y + z`, which
-  arm64 and `GOAMD64=v3` do and 386 and wasm do not, so two machines may differ by a bit.
-  *Revisit when* a game has to work out armour at run time, for example from mod data: then the
-  formulas move to `fix`, or every product is rounded with an explicit `float64(…)` and tables
-  are checked by hash on 386 and wasm.
+  `Length` (µm), `Area` (µm²), `Energy` (mJ, `int64`), `Inertia` (g·mm², `int64`), `Density`
+  (g/m³), `Areal` (g/m²). Speeds, spins, distances, forces and momenta are `fix.Q` in m/s, rad/s,
+  m, N, N·s and N·m·s, as they come from the sim and go back to it. *Revisit when* something
+  heavier than 2 t or longer than 2 km needs a data sheet.
+- **Float64 only in `physics.Material`, its sheets in `physics/materialconst`, and
+  `projectile.Armour`.** They work out armour limits from material properties; a game writes the
+  results down as integers, and a test compares them within 3%. A lockstep sim must not call them:
+  the Go spec lets a compiler fuse `x*y + z`, which arm64 and `GOAMD64=v3` do and 386 and wasm do
+  not, so two machines may differ by a bit. *Revisit when* a game has to work out armour at run
+  time, for example from mod data: then the formulas move to `fix`, or every product is rounded with
+  an explicit `float64(…)` and tables are checked by hash on 386 and wasm.
 - **Physics saturates.** Overflow gives the largest value, never wraps or panics, as data sheets
   may come from mods (`MulDiv`, `Root`, `Momentum`, `Sheet` are tested at their limits).
   *Revisit when* a caller needs to tell a saturated result from a real one.

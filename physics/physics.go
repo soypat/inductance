@@ -1,9 +1,9 @@
-// Package physics has units of measure and the laws that go from one to another: energy, momentum, drag, collisions, the
-// size of explosions, and what a material withstands. It knows nothing of guns, bodies or games. Package
-// physics/projectile builds on it.
+// Package physics has units of measure and the laws that go from one to another: energy, momentum, drag, collisions, how
+// things turn, the size of explosions, and what a material withstands. It knows nothing of guns, bodies or games.
+// Package physics/projectile builds on it, and package physics/materialconst holds what is known of real materials.
 //
 // Quantities of a data sheet are integers of a small unit, each with a type of its own: [Mass], [Length], [Area],
-// [Density], [Areal], [Energy]. Those that a simulation moves by are of type [fix.Q], in metres, seconds and newton
+// [Density], [Areal], [Energy], [Inertia]. Those that a simulation moves by are of type [fix.Q], in metres, seconds and newton
 // seconds. So every function that takes no float64 gives the same result on every machine, allocates nothing and may be
 // called in a tick. What does not fit its type becomes the greatest number that does, and never wraps around.
 //
@@ -55,13 +55,13 @@ const (
 	Kilojoule        = 1000 * Joule
 )
 
-// Density is a number of grams per cubic metre.
-type Density int32
+// Inertia is a moment of inertia, a number of g·mm²: how much angular momentum it takes to turn something about an axis.
+type Inertia int64
 
-const (
-	Air   Density = 1200 // At sea level and 20 °C.
-	Water Density = 1e6
-)
+const KilogramSquareMetre Inertia = 1e9
+
+// Density is a number of grams per cubic metre. Package physics/materialconst has those of air and water.
+type Density int32
 
 // Areal is a number of grams per square metre, by which sheets and plates are compared.
 type Areal int32
@@ -69,8 +69,6 @@ type Areal int32
 const (
 	// Gravity is that of the Earth in m/s².
 	Gravity fix.Q = 642_689 // 9.80665
-	// SoundSpeed is that of air at 20 °C in m/s.
-	SoundSpeed = 343 * fix.One
 
 	tntPerGram = 4184 // Joules.
 )
@@ -99,9 +97,9 @@ func KineticEnergy(m Mass, speed fix.Q) Energy {
 	return Energy(min(MulDiv(uint64(m), v*v, 2000<<(2*fix.FracBits)), math.MaxInt64))
 }
 
-// Momentum returns that of a mass at a speed in m/s, in newton seconds.
+// Momentum returns that of a mass at a speed in m/s, in newton seconds. It goes the same way.
 func Momentum(m Mass, speed fix.Q) fix.Q {
-	return Q(MulDiv(uint64(m), uint64(max(speed, 0)), uint64(Kilogram)))
+	return scale(speed, uint64(max(m, 0)), uint64(Kilogram))
 }
 
 // Stick returns what becomes of the energy of m when it runs into something at rest that it then moves on with.
@@ -142,6 +140,32 @@ func Decay(dist, length fix.Q) fix.Q {
 	return f
 }
 
+// Rod returns the inertia of a thin rod of that mass about one of its ends: ml²/3.
+func Rod(m Mass, long Length) Inertia {
+	l := uint64(max(long, 0))
+	return Inertia(min(MulDiv(l*l, uint64(max(m, 0)), 3e9), math.MaxInt64))
+}
+
+// AngularMomentum returns that of something that turns at a speed in rad/s, in newton metre seconds, the same way around. A moment in
+// newton metres changes it by as much in each second.
+func AngularMomentum(i Inertia, spin fix.Q) fix.Q {
+	return scale(spin, uint64(max(i, 0)), uint64(KilogramSquareMetre))
+}
+
+// Spin returns the speed in rad/s at which something of that inertia has so much angular momentum.
+func Spin(momentum fix.Q, i Inertia) fix.Q {
+	return scale(momentum, uint64(KilogramSquareMetre), uint64(max(i, 0)))
+}
+
+// Weight returns the force in newtons that holds m up on Earth.
+func Weight(m Mass) fix.Q { return Momentum(m, Gravity) }
+
+// Centripetal returns the force in newtons that holds m on a circle at a speed in rad/s: mω²r. It pulls as hard on whoever swings it.
+func Centripetal(m Mass, radius Length, spin fix.Q) fix.Q {
+	v := uint64(spin.Abs())
+	return Q(MulDiv(MulDiv(v*v, uint64(max(radius, 0)), uint64(Metre)<<fix.FracBits), uint64(max(m, 0)), uint64(Kilogram)))
+}
+
 // TNT returns the energy of so much of it.
 func TNT(m Mass) Energy { return Energy(m) * tntPerGram }
 
@@ -149,6 +173,17 @@ func TNT(m Mass) Energy { return Energy(m) * tntPerGram }
 // so many times the distance, and in so many times the time, what one of a kilogram does.
 func BlastScale(charge Mass) fix.Q {
 	return Q(Root(MulDiv(uint64(max(charge, 0)), 1<<(3*fix.FracBits), uint64(Kilogram)), 3))
+}
+
+// scale returns v*a/c with the sign of v, rounded toward zero, or the greatest number of that sign if it does not fit or c is zero.
+func scale(v fix.Q, a, c uint64) fix.Q {
+	switch {
+	case v > 0:
+		return Q(MulDiv(uint64(v), a, c))
+	case v < 0:
+		return -Q(MulDiv(uint64(-int64(v)), a, c))
+	}
+	return 0
 }
 
 // Q returns n, in units of 1/65536, as a fix.Q, or the greatest one if it does not fit.

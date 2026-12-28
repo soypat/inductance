@@ -6,6 +6,7 @@ import (
 
 	"github.com/soypat/inductance/fix"
 	"github.com/soypat/inductance/physics"
+	"github.com/soypat/inductance/physics/materialconst"
 	. "github.com/soypat/inductance/physics/projectile"
 )
 
@@ -115,7 +116,7 @@ func TestDirected(t *testing.T) {
 func TestFlight(t *testing.T) {
 	const hz = 60
 	r := ball762()
-	reach := r.Reach(r.Drag, physics.Air)
+	reach := r.Reach(r.Drag, materialconst.Air)
 	for _, tc := range []struct {
 		name  string
 		vel   Vec
@@ -169,7 +170,7 @@ func TestDrop(t *testing.T) {
 		{"7.62 at 1000 m", &ball, ball.Drag, fix.Int(1000)},
 		{"7.62 at 300 m on the moon, but for its gravity", &ball, 0, fix.Int(300)},
 	} {
-		reach := tc.r.Reach(tc.drag, physics.Air)
+		reach := tc.r.Reach(tc.drag, materialconst.Air)
 		f := Flight{Vel: Vec{X: tc.r.Speed}}
 		var was Flight
 		ticks := 0
@@ -196,7 +197,7 @@ func TestAllocations(t *testing.T) {
 	r, f := ball762(), Flight{Vel: Vec{X: fix.Int(838)}}
 	var sum fix.Q
 	n := testing.AllocsPerRun(10, func() {
-		f.Step(r.Reach(r.Drag, physics.Air), Vec{}, physics.Gravity, 60)
+		f.Step(r.Reach(r.Drag, materialconst.Air), Vec{}, physics.Gravity, 60)
 		drop, _ := Drop(fix.Int(100), r.Speed, 0)
 		body, _ := Behind(500*physics.Joule, r.Mass, 5300, 80*mm)
 		sum += drop + fix.Q(body) + Through(fix.Half, 3) + fix.Q(r.Punch(r.Speed))

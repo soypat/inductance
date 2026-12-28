@@ -6,6 +6,7 @@ import (
 
 	"github.com/soypat/inductance/fix"
 	. "github.com/soypat/inductance/physics"
+	"github.com/soypat/inductance/physics/materialconst"
 )
 
 func TestEnergyAndMomentum(t *testing.T) {
@@ -17,7 +18,7 @@ func TestEnergyAndMomentum(t *testing.T) {
 		momentum float64 // N·s
 	}{
 		{"9 mm", 745 * Gram / 100, fix.Int(350), 456.3, 2.6075},
-		{"backwards", 745 * Gram / 100, -fix.Int(350), 456.3, 0},
+		{"backwards", 745 * Gram / 100, -fix.Int(350), 456.3, -2.6075},
 		{"rod of a tank gun", 4600 * Gram, fix.Int(1600), 5.888e6, 7360},
 		{"splinter", Milligram, fix.Int(2000), 2, .002},
 		{"what falls off a table", Kilogram, fix.Ratio(38, 10), 7.22, 3.8},
@@ -27,9 +28,51 @@ func TestEnergyAndMomentum(t *testing.T) {
 		if got := float64(KineticEnergy(tc.mass, tc.speed)) / float64(Joule); math.Abs(got-tc.joules) > 1e-3*tc.joules+1e-3 {
 			t.Errorf("%s: %v J, want %v", tc.name, got, tc.joules)
 		}
-		if got := float(Momentum(tc.mass, tc.speed)); math.Abs(got-tc.momentum) > 1e-3*tc.momentum+1e-4 {
+		if got := float(Momentum(tc.mass, tc.speed)); math.Abs(got-tc.momentum) > 1e-3*math.Abs(tc.momentum)+1e-4 {
 			t.Errorf("%s: %v N·s, want %v", tc.name, got, tc.momentum)
 		}
+	}
+}
+
+func TestTurning(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mass     Mass
+		long     Length
+		spin     fix.Q // rad/s
+		inertia  float64
+		momentum float64 // N·m·s
+		pull     float64 // N, of all its mass in the middle.
+	}{
+		{"rifle", 4 * Kilogram, 800 * Millimetre, fix.Int(5), .85333, 4.2667, 40},
+		{"recoilless rifle", 20 * Kilogram, 850 * Millimetre, fix.Int(3), 4.81667, 14.45, 76.5},
+		{"backwards", 20 * Kilogram, 850 * Millimetre, -fix.Int(3), 4.81667, -14.45, 76.5},
+		{"clock hand", 10 * Gram, 100 * Millimetre, fix.Ratio(105, 1000), 3.3333e-5, 3.5e-6, 5.5e-6},
+		{"at rest", Kilogram, Metre, 0, .33333, 0, 0},
+		{"nothing", 0, Metre, fix.Int(9), 0, 0, 0},
+		{"without inertia", 0, 0, -fix.Int(2), 0, 0, 0},
+		{"faster than fits", 2000 * Kilogram, 100 * Metre, fix.Int(30000), 6.66667e6, float(fix.Max), float(fix.Max)},
+	} {
+		i := Rod(tc.mass, tc.long)
+		if got := float64(i) / float64(KilogramSquareMetre); math.Abs(got-tc.inertia) > 1e-4*tc.inertia {
+			t.Errorf("%s: %v kg·m², want %v", tc.name, got, tc.inertia)
+		}
+		l := AngularMomentum(i, tc.spin)
+		if got := float(l); math.Abs(got-tc.momentum) > 1e-3*math.Abs(tc.momentum)+2e-5 {
+			t.Errorf("%s: %v N·m·s, want %v", tc.name, got, tc.momentum)
+		}
+		if back := float(Spin(l, i)); math.Abs(tc.momentum) > 1 && l < fix.Max && math.Abs(back-float(tc.spin)) > 1e-3 {
+			t.Errorf("%s: %v rad/s from its momentum, want %v", tc.name, back, float(tc.spin))
+		}
+		if got := float(Centripetal(tc.mass, tc.long/2, tc.spin)); math.Abs(got-tc.pull) > 1e-3*tc.pull+2e-5 {
+			t.Errorf("%s: pulls with %v N, want %v", tc.name, got, tc.pull)
+		}
+	}
+	if left, right := Spin(-fix.One, 0), Spin(fix.One, 0); left != -fix.Max || right != fix.Max || Spin(0, 0) != 0 {
+		t.Errorf("without inertia: %v and %v rad/s", float(left), float(right))
+	}
+	if got := float(Weight(Kilogram)); math.Abs(got-9.80665) > 1e-4 {
+		t.Errorf("a kilogram weighs %v N", got)
 	}
 }
 
@@ -72,12 +115,12 @@ func TestDrag(t *testing.T) {
 		medium Density
 		metres float64
 	}{
-		{"air", fix.Ratio(3, 10), Air, 650.6},
-		{"twice the drag", fix.Ratio(6, 10), Air, 325.3},
-		{"thin air", fix.Ratio(3, 10), Air / 2, 1301.2},
-		{"water", fix.Ratio(3, 10), Water, .7807},
+		{"air", fix.Ratio(3, 10), materialconst.Air, 650.6},
+		{"twice the drag", fix.Ratio(6, 10), materialconst.Air, 325.3},
+		{"thin air", fix.Ratio(3, 10), materialconst.Air / 2, 1301.2},
+		{"water", fix.Ratio(3, 10), materialconst.Water, .7807},
 		{"vacuum", fix.Ratio(3, 10), 0, 0},
-		{"no drag", 0, Air, 0},
+		{"no drag", 0, materialconst.Air, 0},
 	} {
 		if got := float(RelaxationLength(745*Gram/100, nine, tc.drag, tc.medium)); math.Abs(got-tc.metres) > 1e-3*tc.metres {
 			t.Errorf("%s: %v m, want %v", tc.name, got, tc.metres)
@@ -146,7 +189,7 @@ func TestIntegers(t *testing.T) {
 
 // Heat that lies on a vest for as long as a lump of phosphorus burns gets nowhere, and gets through a pan.
 func TestSoak(t *testing.T) {
-	kevlar, steel, unknown := KevlarKM2(), Steel316L(), SK76()
+	kevlar, steel, unknown := materialconst.KevlarKM2(), materialconst.Steel316L(), materialconst.SK76()
 	if got := kevlar.Soak(.0037); got < 600 {
 		t.Errorf("it takes %.0f s through a vest", got)
 	}

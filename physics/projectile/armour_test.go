@@ -6,6 +6,7 @@ import (
 
 	"github.com/soypat/inductance/fix"
 	"github.com/soypat/inductance/physics"
+	"github.com/soypat/inductance/physics/materialconst"
 	. "github.com/soypat/inductance/physics/projectile"
 )
 
@@ -15,7 +16,7 @@ func TestLimit(t *testing.T) {
 	nine := Solid{Mass: 804 * gram / 100, Caliber: 9 * mm}                                      // Full metal jacket.
 	fragment := Solid{Mass: 1102 * gram / 1000, Caliber: 546 * mm / 100, Composition: Splinter} // The 17 grain that simulates one.
 	ball := Solid{Mass: 96 * gram / 10, Caliber: 782 * mm / 100}                                // 7.62x51 M80.
-	km2, k29, sk76 := physics.KevlarKM2(), physics.Kevlar29(), physics.SK76()
+	km2, k29, sk76 := materialconst.KevlarKM2(), materialconst.Kevlar29(), materialconst.SK76()
 	steel := func(mm, brinell float64) Armour {
 		return Armour{Material: physics.Material{Density: 7850, Brinell: brinell}, Areal: 7.85 * mm, Share: 1}
 	}
