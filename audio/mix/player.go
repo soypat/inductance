@@ -40,6 +40,7 @@ type Player struct {
 	out   Output
 	state audio.State
 	bus   [audio.MaxBuses]float32 // Gains as last submitted.
+	low   [audio.MaxBuses]float32 // Cutoffs as last submitted.
 	queue queue
 
 	// The output's, unless stopped.
@@ -59,8 +60,8 @@ func (p *Player) Configure(out Output, cfg Config) error {
 	if p.state != audio.StateStopped {
 		return inductance.ErrBusy
 	}
-	// The gains of every bus must fit, which Poll sends first.
-	if cfg.Queue < audio.MaxBuses || cfg.Queue&(cfg.Queue-1) != 0 || cfg.Queue > 1<<20 {
+	// The gain and cutoff of every bus must fit, which Poll sends first.
+	if cfg.Queue < 2*audio.MaxBuses || cfg.Queue&(cfg.Queue-1) != 0 || cfg.Queue > 1<<20 {
 		return inductance.ErrConfig
 	}
 	if err := p.mixer.Configure(cfg); err != nil {
@@ -73,6 +74,7 @@ func (p *Player) Configure(out Output, cfg Config) error {
 	for i := range p.bus {
 		p.bus[i] = 1
 	}
+	p.low = [audio.MaxBuses]float32{}
 	return nil
 }
 
@@ -127,9 +129,10 @@ func (p *Player) Poll() (audio.State, error) {
 		state, err = p.out.Poll()
 	}
 	if state == audio.StateRunning && p.state != state {
-		var cmds [audio.MaxBuses]audio.Cmd
+		var cmds [2 * audio.MaxBuses]audio.Cmd
 		for i, g := range p.bus {
 			cmds[i] = audio.Cmd{Op: audio.OpBus, Bus: audio.Bus(i), Params: audio.Params{Gain: g}}
+			cmds[audio.MaxBuses+i] = audio.Cmd{Op: audio.OpLowPass, Bus: audio.Bus(i), Cutoff: p.low[i]}
 		}
 		if p.queue.write(cmds[:]) < len(cmds) {
 			return p.state, nil // The output has not read what it was sent before. Try again.
@@ -146,8 +149,12 @@ func (p *Player) Submit(cmds []audio.Cmd) int {
 		n = p.queue.write(cmds)
 	}
 	for i := range cmds[:n] {
-		if c := &cmds[i]; c.Op == audio.OpBus && c.Bus < audio.MaxBuses {
+		switch c := &cmds[i]; {
+		case c.Bus >= audio.MaxBuses:
+		case c.Op == audio.OpBus:
 			p.bus[c.Bus] = c.Gain
+		case c.Op == audio.OpLowPass && c.Cutoff >= 0:
+			p.low[c.Bus] = c.Cutoff
 		}
 	}
 	return n

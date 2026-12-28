@@ -14,11 +14,12 @@ func _() {
 	_ = x[OpStop-4]
 	_ = x[OpStopAll-5]
 	_ = x[OpBus-6]
+	_ = x[OpLowPass-7]
 }
 
-const _Op_name = "playloopsetstopstop allbus"
+const _Op_name = "playloopsetstopstop allbuslow pass"
 
-var _Op_index = [...]uint8{0, 4, 8, 11, 15, 23, 26}
+var _Op_index = [...]uint8{0, 4, 8, 11, 15, 23, 26, 34}
 
 func (i Op) String() string {
 	idx := int(i) - 1

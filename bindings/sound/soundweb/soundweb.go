@@ -24,6 +24,8 @@ const (
 	pollChunks = 16   // Most chunks a Poll reads of each source without a view: 1.5 s at 44.1 kHz.
 
 	shortestFade = 0.002 // Seconds. Shorter ones click.
+
+	butterworth = -3.0103 // Q of a low-pass filter in decibels, as Web Audio takes it: 12 dB an octave, without a peak.
 )
 
 // The page's gestures that let a browser start sound.
@@ -49,12 +51,20 @@ type Player struct {
 	voices []voice
 	sounds []sound
 	gains  [audio.MaxBuses]float32
+	lows   [audio.MaxBuses]float32 // Cutoffs, 0 for none.
 	stats  audio.Stats
 
 	ctx       js.Value // AudioContext, made by the first Start.
 	out       js.Value // Compressor before the speakers: many sounds at once must not crackle.
 	buses     [audio.MaxBuses]js.Value
 	onGesture js.Func
+
+	// A bus goes through its low-pass filter only while it has a cutoff. On the way back to
+	// none the cutoff rises to half the rate, where the filter changes nothing, and the bus
+	// goes straight to the compressor again once it is there.
+	filters [audio.MaxBuses]js.Value // BiquadFilterNode.
+	dull    uint8                    // Bit b: bus b goes through its filter.
+	opens   [audio.MaxBuses]float64  // Time at which a filter on its way to none is there, or 0.
 
 	// To copy samples: chunk views the memory of raw.
 	pcm    []byte
@@ -101,6 +111,7 @@ func (p *Player) Configure(cfg Config) error {
 	for i := range p.gains {
 		p.gains[i] = 1
 	}
+	p.lows = [audio.MaxBuses]float32{}
 	if p.pcm == nil {
 		p.pcm = make([]byte, chunkLen*4)
 		p.floats = make([]byte, chunkLen*4)
@@ -214,12 +225,17 @@ func (p *Player) Start() error {
 		for i := range p.buses {
 			p.buses[i] = p.ctx.Call("createGain")
 			p.buses[i].Call("connect", p.out)
+			p.filters[i] = p.ctx.Call("createBiquadFilter")
+			p.filters[i].Set("type", "lowpass")
+			p.filters[i].Get("Q").Set("value", butterworth)
 		}
 	}
 	now := p.now()
 	for i, g := range p.gains {
 		glide(p.buses[i].Get("gain"), g, now, 0)
+		p.lowPass(audio.Bus(i), p.lows[i], now, 0)
 	}
+	p.reap(now)
 	p.stats = audio.Stats{}
 	p.state = audio.StateStarting
 	p.onGesture = js.FuncOf(func(js.Value, []js.Value) any {
@@ -261,9 +277,11 @@ func (p *Player) Poll() (audio.State, error) {
 
 // Submit implements audio.Player. It always takes all of cmds.
 func (p *Player) Submit(cmds []audio.Cmd) int {
-	running := p.state == audio.StateRunning
+	// Buses take their gains and cutoffs from Start on, also while the browser keeps the
+	// context suspended; voices only once it runs.
+	running, live := p.state == audio.StateRunning, p.state != audio.StateStopped
 	var now float64
-	if running && len(cmds) > 0 {
+	if live && len(cmds) > 0 {
 		now = p.now()
 		p.reap(now)
 	}
@@ -274,8 +292,17 @@ func (p *Player) Submit(cmds []audio.Cmd) int {
 			q, ok := (audio.Params{Gain: c.Gain}).Clamp()
 			if ok && c.Bus < audio.MaxBuses && q.Gain != p.gains[c.Bus] {
 				p.gains[c.Bus] = q.Gain
-				if running {
+				if live {
 					glide(p.buses[c.Bus].Get("gain"), q.Gain, now, max(fade, shortestFade))
+				}
+			}
+			continue
+		}
+		if c.Op == audio.OpLowPass {
+			if c.Bus < audio.MaxBuses && c.Cutoff >= 0 && c.Cutoff != p.lows[c.Bus] { // Not NaN either.
+				p.lows[c.Bus] = c.Cutoff
+				if live {
+					p.lowPass(c.Bus, c.Cutoff, now, max(fade, shortestFade))
 				}
 			}
 			continue
@@ -338,13 +365,45 @@ func (p *Player) Stats() audio.Stats {
 
 func (p *Player) now() float64 { return p.ctx.Get("currentTime").Float() }
 
-// reap frees the voices that are over.
+// reap frees the voices that are over, and takes the filters out that are open.
 func (p *Player) reap(now float64) {
 	for i := range p.voices {
 		if v := &p.voices[i]; v.active && now >= v.end {
 			v.cut()
 		}
 	}
+	for b, at := range p.opens {
+		if at != 0 && now >= at {
+			p.buses[b].Call("disconnect")
+			p.filters[b].Call("disconnect")
+			p.buses[b].Call("connect", p.out)
+			p.dull &^= 1 << b
+			p.opens[b] = 0
+		}
+	}
+}
+
+// lowPass sweeps the cutoff of bus b to hz over fade seconds, in equal steps of pitch as
+// audio/mix does, and puts the bus's filter in its way first if it is not.
+func (p *Player) lowPass(b audio.Bus, hz float32, now, fade float64) {
+	rate := p.ctx.Get("sampleRate").Float()
+	freq := p.filters[b].Get("frequency")
+	if hz == 0 || float64(hz) >= min(audio.MaxCutoff, 0.45*rate) {
+		if p.dull>>b&1 != 0 {
+			sweep(freq, rate/2, now, fade)
+			p.opens[b] = now + fade
+		}
+		return
+	}
+	if p.dull>>b&1 == 0 {
+		freq.Call("setValueAtTime", rate/2, now) // Where the filter changes nothing.
+		p.buses[b].Call("disconnect")
+		p.buses[b].Call("connect", p.filters[b])
+		p.filters[b].Call("connect", p.out)
+		p.dull |= 1 << b
+	}
+	p.opens[b] = 0
+	sweep(freq, max(float64(hz), audio.MinCutoff), now, fade)
 }
 
 // find returns the voice named k, or nil.
@@ -506,6 +565,17 @@ func (v *voice) cut() {
 }
 
 // glide moves an AudioParam to x: most of the way within fade seconds, or at once if fade is 0.
+// sweep moves a param to x, which must be above 0, over fade seconds, in equal ratios.
+func sweep(param js.Value, x, now, fade float64) {
+	param.Call("cancelScheduledValues", now)
+	if fade == 0 {
+		param.Call("setValueAtTime", x, now)
+		return
+	}
+	param.Call("setValueAtTime", param.Get("value"), now)
+	param.Call("exponentialRampToValueAtTime", x, now+fade)
+}
+
 func glide(param js.Value, x float32, now, fade float64) {
 	if fade == 0 {
 		param.Call("setValueAtTime", x, now)

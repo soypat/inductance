@@ -54,6 +54,11 @@ const (
 	OpStopAll // stop all
 	// OpBus sets the gain of Bus.
 	OpBus // bus
+	// OpLowPass dulls Bus: what lies above Cutoff hertz fades, by 12 dB an octave, as the high
+	// notes fade first for tired ears or through a wall. The cutoff glides there over FadeMs, in
+	// equal steps of pitch. A Cutoff of 0, or MaxCutoff and above, lets all through again. Other
+	// buses stay clear.
+	OpLowPass // low pass
 )
 
 // Limits of [Params]. Players clamp what lies outside.
@@ -61,6 +66,13 @@ const (
 	MaxGain = 4
 	MinRate = 1.0 / 16
 	MaxRate = 16
+)
+
+// Limits of Cmd.Cutoff, in hertz. A player lifts a lower cutoff to MinCutoff, and lets all
+// through from MaxCutoff, or from 0.45 of its output's rate if that is lower.
+const (
+	MinCutoff = 20
+	MaxCutoff = 20000
 )
 
 // SmoothMs is the FadeMs that [List.Loop] and [List.Set] use. It spans a few video frames, so a
@@ -89,7 +101,7 @@ func (p Params) Clamp() (Params, bool) {
 	}, true
 }
 
-// Cmd is one command, 24 bytes without pointers. Which fields matter depends on Op.
+// Cmd is one command, 28 bytes without pointers. Which fields matter depends on Op.
 type Cmd struct {
 	Op       Op
 	Bus      Bus
@@ -99,6 +111,7 @@ type Cmd struct {
 	FadeMs   uint16 // Time to reach Params, or silence. 0 is as fast as it goes without a click.
 	Key      Key
 	Params
+	Cutoff float32 // Of OpLowPass, in hertz.
 }
 
 // State is what a player's output is doing.
@@ -145,10 +158,12 @@ type Player interface {
 	// says why the output failed.
 	Poll() (State, error)
 	// Submit copies cmds in order and returns how many it took, which may be fewer than all.
-	// While the output is not running it takes all of them, remembers the bus gains and
-	// discards the rest, so that nothing piles up to be heard later. See [List.Flush].
+	// While the output is not running it takes all of them, remembers the gains and cutoffs of
+	// the buses and discards the rest, so that nothing piles up to be heard later. See
+	// [List.Flush].
 	Submit(cmds []Cmd) int
-	// Stop silences and closes the output. Loaded sounds and bus gains stay.
+	// Stop silences and closes the output. Loaded sounds and the gains and cutoffs of the buses
+	// stay.
 	Stop() error
 	// Stats returns the counters, for an overlay.
 	Stats() Stats

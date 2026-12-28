@@ -441,15 +441,17 @@ func TestPlayerLifecycle(t *testing.T) {
 		return f[199].L()
 	}
 	check(p.Start(), inductance.ErrConfig)
-	check(p.Configure(&d, Config{Rate: rate, Voices: 4, Sounds: 1, Queue: 8}), nil)
+	check(p.Configure(&d, Config{Rate: rate, Voices: 4, Sounds: 1, Queue: 8}), inductance.ErrConfig)
+	check(p.Configure(&d, Config{Rate: rate, Voices: 4, Sounds: 1, Queue: 16}), nil)
 	check(p.Load(0, flat(8000, 100000)), nil)
 	shot := play(0, full(-1))
 	bus := audio.Cmd{Op: audio.OpBus, Params: audio.Params{Gain: 0.5}}
+	dull := audio.Cmd{Op: audio.OpLowPass, Bus: 3, Cutoff: 700}
 	for range 2 { // It can be started again.
 		check(p.Start(), nil)
 		check(p.Start(), inductance.ErrBusy)
-		// While starting, everything is taken, and only the gain of the bus remains.
-		cmds := append(slices.Repeat([]audio.Cmd{shot}, 20), bus)
+		// While starting, everything is taken, and only the gain and cutoff of buses remain.
+		cmds := append(slices.Repeat([]audio.Cmd{shot}, 20), bus, dull)
 		if n := p.Submit(cmds); n != len(cmds) {
 			t.Fatalf("took %d", n)
 		}
@@ -460,15 +462,18 @@ func TestPlayerLifecycle(t *testing.T) {
 		if s, err := p.Poll(); s != audio.StateRunning || err != nil {
 			t.Fatal(s, err)
 		}
-		if n := p.Submit([]audio.Cmd{shot}); n != 0 { // Full of bus gains until the device reads.
+		if n := p.Submit([]audio.Cmd{shot}); n != 0 { // Full of buses until the device reads.
 			t.Fatalf("took %d", n)
 		}
 		level()
-		if n := p.Submit(slices.Repeat([]audio.Cmd{shot}, 9)); n != 8 {
+		if p.mixer.dull != 1<<3 {
+			t.Fatalf("dull buses %b", p.mixer.dull)
+		}
+		if n := p.Submit(slices.Repeat([]audio.Cmd{shot}, 17)); n != 16 {
 			t.Fatalf("took %d of a full queue", n)
 		}
 		level()
-		if x, st := level(), p.Stats(); x != 4*4000 || st.Voices != 4 || st.Stolen != 4 {
+		if x, st := level(), p.Stats(); x != 4*4000 || st.Voices != 4 || st.Stolen != 12 {
 			t.Fatalf("level %d, %+v", x, st)
 		}
 		check(p.Stop(), nil)
@@ -480,7 +485,7 @@ func TestPlayerLifecycle(t *testing.T) {
 func TestLoadWhilePlaying(t *testing.T) {
 	var d device
 	var p Player
-	if err := p.Configure(&d, Config{Rate: rate, Voices: 8, Sounds: 2, Queue: 8}); err != nil {
+	if err := p.Configure(&d, Config{Rate: rate, Voices: 8, Sounds: 2, Queue: 16}); err != nil {
 		t.Fatal(err)
 	}
 	load := func(id audio.SoundID, level int16, want error) {
@@ -648,14 +653,14 @@ func TestReplacedSourceIsFree(t *testing.T) {
 
 func TestQueueKeepsOrder(t *testing.T) {
 	var p Player
-	if err := p.Configure(nil, Config{Rate: rate, Voices: 1, Sounds: 1, Queue: 8}); err != nil {
+	if err := p.Configure(nil, Config{Rate: rate, Voices: 1, Sounds: 1, Queue: 16}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Start(); err != nil {
 		t.Fatal(err)
 	}
 	p.ReadFrames(nil)
-	for i := range 50 { // Batches of 5 in a ring of 8 wrap in every way.
+	for i := range 50 { // Batches of 5 in a ring of 16 wrap in every way.
 		var cmds [5]audio.Cmd
 		for b := range cmds {
 			cmds[b] = audio.Cmd{Op: audio.OpBus, Bus: audio.Bus(b), Params: audio.Params{Gain: float32(i+b) / 64}}
@@ -749,10 +754,13 @@ func TestNoAllocations(t *testing.T) {
 	var l audio.List
 	l.Reset(make([]audio.Cmd, 0, 16))
 	f := make([]audio.Frame, 512)
+	cutoffs, frame := [...]float32{700, 2000, 0}, 0
 	if n := testing.AllocsPerRun(100, func() {
 		l.Play(0, 0, 0, full(0.3))
 		l.Loop(1, 1, 1, 1, full(-0.3))
 		l.SetBus(1, 0.5)
+		l.SetLowPass(1, cutoffs[frame%len(cutoffs)]) // On, moving, and off again.
+		frame++
 		l.Flush(&p)
 		file.Poll()
 		p.Poll()
@@ -770,7 +778,8 @@ func BenchmarkMix(b *testing.B) {
 		name     string
 		channels uint8
 		view     bool
-	}{{"mono", 1, true}, {"stereo", 2, true}, {"mono copied", 1, false}} {
+		dull     bool // All voices on a bus with a cutoff.
+	}{{"mono", 1, true, false}, {"stereo", 2, true, false}, {"mono copied", 1, false, false}, {"mono dull", 1, true, true}} {
 		b.Run(tt.name, func(b *testing.B) {
 			c := clip(tt.channels, noise(48000)...)
 			var srcs []audio.Source
@@ -782,6 +791,9 @@ func BenchmarkMix(b *testing.B) {
 				}
 			}
 			m := newMixer(b, voices, srcs...)
+			if tt.dull {
+				m.Apply([]audio.Cmd{dull(0, 700)})
+			}
 			for i := range voices {
 				m.Apply([]audio.Cmd{{Op: audio.OpLoop, Key: audio.Key(i + 1), Sound: audio.SoundID(i), Params: audio.Params{Gain: 0.1, Rate: 0.46}}})
 			}

@@ -15,17 +15,22 @@ import (
 // their params. Run the tests on node: go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec".
 const fake = `
 globalThis.document = {addEventListener(){}, removeEventListener(){}};
-class Param { value = 0; setValueAtTime(x) { this.value = x; } setTargetAtTime(x) { this.value = x; } cancelScheduledValues() {} }
+class Param {
+	value = 0;
+	setValueAtTime(x) { this.value = x; } setTargetAtTime(x) { this.value = x; } exponentialRampToValueAtTime(x) { this.value = x; }
+	cancelScheduledValues() {}
+}
 class Node {
-	constructor() { for (const p of ["gain", "pan", "playbackRate", "threshold", "ratio", "attack", "release"]) this[p] = new Param(); }
-	connect() {} disconnect() {} start() { fakeStarts++; } stop() {}
+	constructor() { for (const p of ["gain", "pan", "playbackRate", "threshold", "ratio", "attack", "release", "frequency", "Q"]) this[p] = new Param(); }
+	connect(to) { this.to = to; } disconnect() { this.to = null; } start() { fakeStarts++; } stop() {}
 }
 globalThis.fakeStarts = 0;
 globalThis.AudioContext = class {
-	constructor() { globalThis.fakeCtx = this; this.state = "suspended"; this.currentTime = 0; }
+	constructor() { globalThis.fakeCtx = this; this.state = "suspended"; this.currentTime = 0; this.sampleRate = 48000; }
 	resume() {} suspend() { this.state = "suspended"; }
 	createGain() { return new Node(); } createStereoPanner() { return new Node(); }
 	createBufferSource() { return new Node(); } createDynamicsCompressor() { return new Node(); }
+	createBiquadFilter() { return new Node(); }
 };
 globalThis.AudioBuffer = class {
 	constructor(o) { this.data = Array.from({length: o.numberOfChannels}, () => new Float32Array(o.length)); globalThis.fakeBuffer = this; }
@@ -135,6 +140,9 @@ func TestLifecycle(t *testing.T) {
 	if n := js.Global().Get("fakeStarts").Int(); n != 0 {
 		t.Errorf("%d sounds started before the user allowed any", n)
 	}
+	if g := p.buses[1].Get("gain").Get("value").Float(); g != 0.25 {
+		t.Errorf("bus gain %v while the browser waits for the user", g)
+	}
 	if err := p.Stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +156,60 @@ func TestLifecycle(t *testing.T) {
 	}
 	if err := p.Stop(); err != nil || p.Stats().Voices != 0 {
 		t.Error(err, p.Stats())
+	}
+}
+
+// TestLowPass dulls bus 1 in steps, each one second after the last, and looks at where the bus
+// goes and at its filter's cutoff.
+func TestLowPass(t *testing.T) {
+	nan := float32(math.NaN())
+	low := func(b audio.Bus, hz float32) audio.Cmd {
+		return audio.Cmd{Op: audio.OpLowPass, Bus: b, FadeMs: 40, Cutoff: hz}
+	}
+	for _, tt := range []struct {
+		name    string
+		cmds    []audio.Cmd // While starting, then while running.
+		running []audio.Cmd
+		cutoff  float64 // 0: the bus goes straight to the compressor.
+	}{
+		{"none", nil, nil, 0},
+		{"dull", nil, []audio.Cmd{low(1, 700)}, 700},
+		{"lower", nil, []audio.Cmd{low(1, 700), low(1, 300)}, 300},
+		{"below the lowest", nil, []audio.Cmd{low(1, 5)}, audio.MinCutoff},
+		{"and back", nil, []audio.Cmd{low(1, 700), low(1, 0)}, 0},
+		{"above the highest", nil, []audio.Cmd{low(1, 700), low(1, 30000)}, 0},
+		{"back and dull again", nil, []audio.Cmd{low(1, 700), low(1, 0), low(1, 2000)}, 2000},
+		{"before running", []audio.Cmd{low(1, 900)}, nil, 900},
+		{"nonsense", nil, []audio.Cmd{low(1, nan), low(1, -700), low(audio.MaxBuses, 700), low(0, 700)}, 0},
+	} {
+		p := newPlayer(t, 2)
+		if err := p.Start(); err != nil {
+			t.Fatal(err)
+		}
+		at(0)
+		p.Submit(tt.cmds)
+		js.Global().Get("fakeCtx").Set("state", "running")
+		if s, err := p.Poll(); s != audio.StateRunning || err != nil {
+			t.Fatal(s, err)
+		}
+		for i := range tt.running {
+			at(float64(i))
+			p.Submit(tt.running[i : i+1])
+		}
+		at(float64(len(tt.running)) + 1)
+		p.Poll()
+		bus, filter := p.buses[1].Get("to"), p.filters[1]
+		switch {
+		case tt.cutoff == 0 && !bus.Equal(p.out):
+			t.Errorf("%s: bus 1 does not go straight to the compressor", tt.name)
+		case tt.cutoff != 0 && (!bus.Equal(filter) || !filter.Get("to").Equal(p.out)):
+			t.Errorf("%s: bus 1 does not go through its filter", tt.name)
+		case tt.cutoff != 0 && filter.Get("frequency").Get("value").Float() != tt.cutoff:
+			t.Errorf("%s: cutoff %v, want %v", tt.name, filter.Get("frequency").Get("value"), tt.cutoff)
+		}
+		if tt.name == "nonsense" && !p.buses[0].Get("to").Equal(p.filters[0]) {
+			t.Errorf("%s: bus 0 is not dull", tt.name)
+		}
 	}
 }
 

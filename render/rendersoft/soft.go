@@ -163,42 +163,71 @@ func (s *Stage) Draw(m *Mesh, t render.Transform, dst Sink) {
 		s.stats.Culled++
 		return
 	}
-	mvp := ms3.MulMat4(s.viewProj, t.Mat4())
-	for i, p := range m.Pos {
-		c, w := mvp.MulPositionW(p)
-		v := clipVert{c.X, c.Y, c.Z, w}
-		code := s.outcode(v)
-		s.clip[i], s.code[i] = v, code
-		if code&needClip == 0 {
-			s.proj[i] = s.project(v)
-		}
-	}
+	s.place(m.Pos, ms3.MulMat4(s.viewProj, t.Mat4()))
 	smooth := m.Color != nil
 	for i := 0; i+2 < len(m.Index); i += 3 {
 		ia, ib, ic := m.Index[i], m.Index[i+1], m.Index[i+2]
 		ca, cb, cc := s.code[ia], s.code[ib], s.code[ic]
-		if ca&cb&cc != 0 {
-			s.stats.Rejected++
-			continue
+		if ca|cb|cc != 0 {
+			if ca&cb&cc != 0 {
+				s.stats.Rejected++
+				continue
+			}
+			if (ca|cb|cc)&needClip != 0 {
+				var face color.NRGBA
+				if !smooth {
+					face = m.Face[i/3]
+				}
+				s.stats.Clipped++
+				s.clipTriangle(m, [3]uint16{ia, ib, ic}, (ca|cb|cc)&needClip, face, dst)
+				continue
+			}
 		}
-		var face color.NRGBA
-		if !smooth {
-			face = m.Face[i/3]
-		}
-		if (ca|cb|cc)&needClip != 0 {
-			s.stats.Clipped++
-			s.clipTriangle(m, [3]uint16{ia, ib, ic}, (ca|cb|cc)&needClip, face, dst)
-			continue
-		}
-		a, b, c := s.proj[ia], s.proj[ib], s.proj[ic]
-		if smooth {
-			a.Color, b.Color, c.Color = m.Color[ia], m.Color[ib], m.Color[ic]
-		}
-		if !m.TwoSided && area(a, b, c) >= 0 {
+		a, b, c := &s.proj[ia], &s.proj[ib], &s.proj[ic]
+		if (int64(b.X)-int64(a.X))*(int64(c.Y)-int64(a.Y)) >= (int64(b.Y)-int64(a.Y))*(int64(c.X)-int64(a.X)) && !m.TwoSided {
+			// Twice its area is not negative. Y grows down the screen, so that of front faces,
+			// counterclockwise as seen, is.
 			s.stats.BackFaces++
 			continue
 		}
-		s.emit(dst, a, b, c, face, smooth)
+		s.tri.V = [3]raster.Vertex{*a, *b, *c}
+		if s.tri.Smooth = smooth; smooth {
+			s.tri.V[0].Color, s.tri.V[1].Color, s.tri.V[2].Color = m.Color[ia], m.Color[ib], m.Color[ic]
+			s.tri.Color = color.NRGBA{}
+		} else {
+			s.tri.Color = m.Face[i/3]
+		}
+		s.stats.Emitted++
+		dst.Fill(&s.tri)
+	}
+}
+
+// place works out where the vertices of a mesh get on the screen, under its transform and the
+// projection.
+func (s *Stage) place(pos []ms3.Vec, mvp ms3.Mat4) {
+	k := mvp.Array()
+	clip, proj, codes := s.clip[:len(pos)], s.proj[:len(pos)], s.code[:len(pos)]
+	for i := range pos {
+		p := &pos[i]
+		x := k[0]*p.X + k[1]*p.Y + k[2]*p.Z + k[3]
+		y := k[4]*p.X + k[5]*p.Y + k[6]*p.Z + k[7]
+		z := k[8]*p.X + k[9]*p.Y + k[10]*p.Z + k[11]
+		w := k[12]*p.X + k[13]*p.Y + k[14]*p.Z + k[15]
+		clip[i] = clipVert{x, y, z, w}
+		if x >= -w && x <= w && y >= -w && y <= w && z >= 0 && z <= w {
+			// In view, as most are: what project does, where nothing can get out of its range.
+			inv := 1 / w
+			codes[i] = 0
+			q := &proj[i]
+			q.X = int32(float32(float32(float32(x*inv)+1)*s.sx) + 0.5)
+			q.Y = int32(float32(float32(1-float32(y*inv))*s.sy) + 0.5)
+			q.Z = uint16(float32(z*inv)*65534 + 0.5)
+			continue
+		}
+		v := clipVert{x, y, z, w}
+		if codes[i] = s.outcode(v); codes[i]&needClip == 0 {
+			proj[i] = s.project(v)
+		}
 	}
 }
 
@@ -361,17 +390,27 @@ func (s *Stage) outcode(v clipVert) uint16 {
 func (s *Stage) project(v clipVert) raster.Vertex {
 	inv := 1 / v.w
 	z := float32(v.z*inv)*65534 + 0.5
+	if z < 0 {
+		z = 0
+	} else if z > 65534 {
+		z = 65534
+	}
 	return raster.Vertex{
 		X: toCoord(float32(float32(v.x*inv)+1) * s.sx),
 		Y: toCoord(float32(1-float32(v.y*inv)) * s.sy),
-		Z: uint16(min(max(z, 0), 65534)),
+		Z: uint16(z),
 	}
 }
 
 // toCoord rounds a subpixel coordinate to nearest, clamped to the rasterizer's range against
-// float rounding at the guard band.
+// float rounding at the guard band. In Go's WebAssembly min and max of floats are calls, so these are
+// comparisons.
 func toCoord(f float32) int32 {
-	f = min(max(f+0.5, -raster.MaxCoord), raster.MaxCoord)
+	if f += 0.5; f < -raster.MaxCoord {
+		f = -raster.MaxCoord
+	} else if f > raster.MaxCoord {
+		f = raster.MaxCoord
+	}
 	i := int32(f)
 	if float32(i) > f {
 		i-- // Floor for negative values.
@@ -381,12 +420,6 @@ func toCoord(f float32) int32 {
 
 // toByte rounds an interpolated colour channel.
 func toByte(f float32) uint8 { return uint8(min(max(f+0.5, 0), 255)) }
-
-// area returns twice the signed area of abc in screen coordinates. Y grows down the screen, so
-// front faces, counterclockwise as seen, have negative area.
-func area(a, b, c raster.Vertex) int64 {
-	return (int64(b.X)-int64(a.X))*(int64(c.Y)-int64(a.Y)) - (int64(b.Y)-int64(a.Y))*(int64(c.X)-int64(a.X))
-}
 
 func (s *Stage) emit(dst Sink, a, b, c raster.Vertex, face color.NRGBA, smooth bool) {
 	s.tri = raster.Triangle{V: [3]raster.Vertex{a, b, c}, Color: face, Smooth: smooth}
@@ -427,8 +460,9 @@ func (l *List) Fill(t *raster.Triangle) {
 	l.tris = append(l.tris, *t)
 }
 
-// Paint fills the kept triangles into the band or tile r was Reset to, in the order received.
-func (l *List) Paint(r *raster.Rasterizer) {
+// Paint fills the kept triangles into the band or tile that r was Reset to, a [raster.Rasterizer]
+// or a [raster.Painter], in the order received.
+func (l *List) Paint(r Sink) {
 	for i := range l.tris {
 		r.Fill(&l.tris[i])
 	}

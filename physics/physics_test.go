@@ -34,6 +34,72 @@ func TestEnergyAndMomentum(t *testing.T) {
 	}
 }
 
+// The US Army measured 164.3 dB at 50 feet from an M26 grenade, whose 156 g of Composition B are worth some 200 g of TNT.
+func TestExplosionIsHeard(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		charge  Mass
+		dist    fix.Q
+		pascals float64
+		level   float64 // dB
+	}{
+		{"M26 at 50 feet", 200 * Gram, fix.Ratio(1524, 100), 3308, 164.4},
+		{"M26 at 100 feet", 200 * Gram, fix.Ratio(3048, 100), 1620, 158.2},
+		{"grenade at 3 m", 75 * Gram, fix.Int(3), 16195, 178.2},
+		{"mine at 10 m", 5 * Kilogram, fix.Int(10), 22205, 180.9},
+		{"where it lies", Kilogram, 0, 8.187e7, 252.2},
+		{"ten times as far as the fit goes", Gram, fix.Int(500), 16.8, 118.1},
+		{"no charge", 0, fix.Int(3), 0, 0},
+	} {
+		p := Overpressure(BlastScale(tc.charge), tc.dist)
+		if got := float64(p); math.Abs(got-tc.pascals) > .01*tc.pascals+1 {
+			t.Errorf("%s: %v Pa, want %v", tc.name, got, tc.pascals)
+		}
+		if got := float(Loudness(p)); math.Abs(got-tc.level) > .1 {
+			t.Errorf("%s: %.2f dB, want %v", tc.name, got, tc.level)
+		}
+	}
+	for _, scale := range []float64{.2, .42, 1.765, 11.4} { // Against the formula itself.
+		for _, z := range []float64{.05, .2, .8, 3, 12, 50, 120, 600} {
+			want := scale * 6.7 * math.Sqrt(1+math.Pow(z/.23, 4)) / (z * z * math.Cbrt(1+math.Pow(z/1.55, 3)))
+			if dist := z * scale; dist < 30_000 {
+				if got := float(BlastImpulse(fix.Q(scale*65536), fix.Q(dist*65536))); math.Abs(got-want) > .01*want+1e-4 {
+					t.Errorf("%v times the reach, scaled %v m away: %v Pa·s, want %v", scale, z, got, want)
+				}
+			}
+		}
+	}
+	if BlastImpulse(0, fix.One) != 0 || BlastImpulse(fix.One, 0) <= 0 {
+		t.Error("impulse of nothing, or none where it lies")
+	}
+	for _, p := range []Pressure{1, 2, 3, 1000, 65535, 65536, 8.187e7, 1 << 62} {
+		if got, want := float(Loudness(p)), 20*math.Log10(float64(p)/20e-6); math.Abs(got-want) > .001 {
+			t.Errorf("%d Pa: %v dB, want %v", p, got, want)
+		}
+	}
+}
+
+// The pressure in a closed room goes with the charge over its volume, and strong waves outrun sound.
+func TestConfined(t *testing.T) {
+	for _, tc := range []struct {
+		charge  Mass
+		volume  fix.Q
+		pascals float64
+	}{{Kilogram, fix.Int(1000), 4350}, {5500 * Gram, fix.Int(57), 419_737}, {75 * Gram, fix.Int(30), 10_875}, {Kilogram, 0, 0}, {0, fix.One, 0}} {
+		if got := float64(Confined(Burnt(tc.charge), tc.volume)); math.Abs(got-tc.pascals) > .001*tc.pascals {
+			t.Errorf("%d g in %v m³: %v Pa, want %v", tc.charge/Gram, float(tc.volume), got, tc.pascals)
+		}
+	}
+	for _, tc := range []struct {
+		p     Pressure
+		speed float64
+	}{{0, 343}, {-5, 343}, {Atmosphere, 467.5}, {419_737, 731}, {10 * Atmosphere, 1061}} {
+		if got := float(FrontSpeed(tc.p)); math.Abs(got-tc.speed) > 1 {
+			t.Errorf("%d Pa: %.1f m/s, want %v", tc.p, got, tc.speed)
+		}
+	}
+}
+
 func TestTurning(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

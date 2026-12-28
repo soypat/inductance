@@ -1,6 +1,6 @@
 package audio
 
-// List collects the commands of one frame, 24 bytes each. Its memory is owned by the caller and
+// List collects the commands of one frame, 28 bytes each. Its memory is owned by the caller and
 // given with Reset; the list never grows. When full, it drops commands and counts them.
 type List struct {
 	cmds    []Cmd
@@ -49,6 +49,12 @@ func (l *List) StopAll(fadeMs uint16) { l.Add(Cmd{Op: OpStopAll, FadeMs: fadeMs}
 // SetBus sets the gain of bus b.
 func (l *List) SetBus(b Bus, gain float32) {
 	l.Add(Cmd{Op: OpBus, Bus: b, FadeMs: SmoothMs, Params: Params{Gain: gain}})
+}
+
+// SetLowPass dulls bus b above hz, as [OpLowPass] says. Send it each frame while it lasts, and 0
+// when it should end, as [List.SetBus].
+func (l *List) SetLowPass(b Bus, hz float32) {
+	l.Add(Cmd{Op: OpLowPass, Bus: b, FadeMs: SmoothMs, Cutoff: hz})
 }
 
 // Flush submits the commands to p. Those p did not take stay, in order, for the next Flush.

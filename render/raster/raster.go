@@ -77,20 +77,31 @@ type Rasterizer struct {
 // and the rasterizer tests and writes them until the next Reset. The caller owns dst and depth,
 // which must stay valid until then. A nil depth draws triangles in call order, the last on top.
 func (r *Rasterizer) Reset(dst Target, x0, y0 int, depth []uint16) {
+	r.Resume(dst, x0, y0, depth)
+	clearDepth(r.depth)
+}
+
+// clearDepth sets all of depth to Far. Copying what is cleared onto the rest, doubling, is memmove
+// natively and memory.copy in wasm, where it is 20 times faster than a store per value.
+func clearDepth(depth []uint16) {
+	if len(depth) == 0 {
+		return
+	}
+	depth[0] = Far
+	for n := 1; n < len(depth); n *= 2 {
+		copy(depth[n:], depth[:n])
+	}
+}
+
+// Resume is Reset without clearing depth, to paint over what is there already: what this
+// Rasterizer or a [Painter] painted.
+func (r *Rasterizer) Resume(dst Target, x0, y0 int, depth []uint16) {
 	w, h := dst.Size()
 	if depth != nil {
 		if len(depth) < w*h {
 			panic("raster: depth buffer smaller than target")
 		}
 		depth = depth[:w*h]
-		// Copying what is cleared onto the rest, doubling, is memmove natively and memory.copy
-		// in wasm, where it is 20 times faster than a store per value.
-		if len(depth) > 0 {
-			depth[0] = Far
-			for n := 1; n < len(depth); n *= 2 {
-				copy(depth[n:], depth[:n])
-			}
-		}
 	}
 	*r = Rasterizer{dst: dst, x0: x0, y0: y0, w: w, h: h, depth: depth}
 	for i := range r.full {

@@ -66,11 +66,21 @@ type Density int32
 // Areal is a number of grams per square metre, by which sheets and plates are compared.
 type Areal int32
 
+// Pressure is a number of pascals.
+type Pressure int64
+
+const (
+	Pascal     Pressure = 1
+	Atmosphere Pressure = 101_325
+)
+
 const (
 	// Gravity is that of the Earth in m/s².
 	Gravity fix.Q = 642_689 // 9.80665
 
-	tntPerGram = 4184 // Joules.
+	tntPerGram   = 4184   // Joules,
+	burntPerGram = 14_500 // and with those of what is left of it as that burns with the air.
+	soundSpeed   = 343 * fix.One
 )
 
 // Metres returns l in metres, rounded down.
@@ -169,10 +179,88 @@ func Centripetal(m Mass, radius Length, spin fix.Q) fix.Q {
 // TNT returns the energy of so much of it.
 func TNT(m Mass) Energy { return Energy(m) * tntPerGram }
 
+// Burnt returns the energy of so much TNT once what is left of it has burned with the air. In the open that comes too late for the
+// wave. Between walls it counts.
+func Burnt(m Mass) Energy { return Energy(m) * burntPerGram }
+
+// Confined returns how far the pressure rises where an energy heats the air between walls that let nothing out: (γ-1)·E/V, for a
+// volume in cubic metres. Gas that hot has a γ of 1.3.
+func Confined(e Energy, volume fix.Q) Pressure {
+	if volume <= 0 {
+		return 0
+	}
+	return Pressure(min(MulDiv(uint64(max(e, 0)), 3<<fix.FracBits, uint64(volume)*10*uint64(Joule)), math.MaxInt64))
+}
+
 // BlastScale returns the cube root of a charge in kilograms. By the law of Hopkinson and Cranz an explosion of that mass does at
 // so many times the distance, and in so many times the time, what one of a kilogram does.
 func BlastScale(charge Mass) fix.Q {
 	return Q(Root(MulDiv(uint64(max(charge, 0)), 1<<(3*fix.FracBits), uint64(Kilogram)), 3))
+}
+
+// Overpressure returns how far the wave of an explosion raises the pressure of the air, at so many metres from a charge in the open
+// whose BlastScale is given. It is the fit of Kinney and Graham to charges of TNT. Zero comes from no charge.
+func Overpressure(scale, dist fix.Q) Pressure {
+	if scale <= 0 {
+		return 0
+	}
+	const far = 500 * fix.One // Beyond, it fades with the distance alone.
+	z := max(MulDiv(uint64(max(dist, 0)), uint64(fix.One), uint64(scale)), 1)
+	near := min(z, uint64(far))
+	// one returns 1 + (near/by)², for by in thousandths, with the bits of a fix.Q.
+	one := func(by uint64) uint64 {
+		x := near * 1000 / by
+		return x*x>>fix.FracBits + uint64(fix.One)
+	}
+	p := MulDiv(808*uint64(Atmosphere), one(4500), uint64(fix.One))
+	for _, by := range [...]uint64{48, 320, 1350} {
+		p = MulDiv(p, uint64(fix.One), Root(one(by)<<fix.FracBits, 2))
+	}
+	return Pressure(MulDiv(p, near, z))
+}
+
+// BlastImpulse returns how many pascal seconds such a wave does to what it passes, until the pressure is back to that of the air. It is
+// another fit of Kinney and Graham.
+func BlastImpulse(scale, dist fix.Q) fix.Q {
+	if scale <= 0 {
+		return 0
+	}
+	z := max(MulDiv(uint64(max(dist, 0)), uint64(fix.One), uint64(scale)), uint64(fix.One)/100)
+	// 6.7·√(1 + (z/0.23)⁴) / (z²·∛(1 + (z/1.55)³)), all with the bits of a fix.Q.
+	const one = uint64(fix.One)
+	mul := func(a, b uint64) uint64 { return MulDiv(a, b, one) }
+	near, far := z*1000/230, z*1000/1550
+	top, under := mul(near, near), far
+	if top < 1<<31 { // Beyond, the 1 is lost.
+		top = Root(top*top+one*one, 2)
+	}
+	if cube := mul(mul(far, far), far); cube < 1<<31 {
+		under = Root((cube+one)<<(2*fix.FracBits), 3)
+	}
+	return Q(MulDiv(MulDiv(67*top, one, max(10*mul(mul(z, z), under), 1)), uint64(scale), one))
+}
+
+// FrontSpeed returns how many metres a second a wave covers that raises the pressure so far. The faint ones go at the speed of sound.
+func FrontSpeed(p Pressure) fix.Q {
+	const squared = 1 << (2 * fix.FracBits)
+	return Q(MulDiv(Root(squared+MulDiv(uint64(max(p, 0)), 6*squared, 7*uint64(Atmosphere)), 2), uint64(soundSpeed), uint64(fix.One)))
+}
+
+// Loudness returns the level of a peak of pressure in decibels above 20 µPa, the faintest that people hear, or zero if it is fainter.
+func Loudness(p Pressure) fix.Q {
+	if p <= 0 {
+		return 0
+	}
+	n := uint64(p)
+	whole := bits.Len64(n) - 1
+	x := n << (63 - whole) >> 32 // From 1 to 2, with 31 bits.
+	log := uint64(whole)
+	for range fix.FracBits { // Its square is twice as far, and tells the next bit of the logarithm.
+		x = x * x >> 31
+		log = log<<1 | x>>32
+		x >>= x >> 32
+	}
+	return Q(log*60206/10000) + 6_159_034 // 6.0206 for each doubling, on top of the 93.979 of a pascal.
 }
 
 // scale returns v*a/c with the sign of v, rounded toward zero, or the greatest number of that sign if it does not fit or c is zero.

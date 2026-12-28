@@ -39,7 +39,7 @@ type Config struct {
 	Rate   uint32 // Frames per second of the output.
 	Voices int    // Sounds playing at once, at most 256.
 	Sounds int    // Slots in the table of sounds, at most 65536.
-	Queue  int    // Commands on their way to a Player's mixer: a power of two, at least 8. A Mixer ignores it.
+	Queue  int    // Commands on their way to a Player's mixer: a power of two, at least 16. A Mixer ignores it.
 }
 
 // DefaultConfig returns a configuration for that many voices and sounds, with a queue for a few
@@ -110,6 +110,13 @@ type Mixer struct {
 	stats   audio.Stats
 	acc     [2 * blockLen]int32
 	scratch [scratchLen * maxFrame]byte
+
+	// Low-pass filters of the buses: 1.9 KB, unused while no bus is dull.
+	low  [audio.MaxBuses]lowPass
+	dull uint8 // Bit b: bus b goes through its filter.
+	top  int32 // Highest cutoff, as a pitch.
+	tans [maxPitch + 1]int32
+	wet  [2 * blockLen]int32 // The voices of one dull bus.
 }
 
 // Configure allocates the voices and the table of sounds, or reuses them if their sizes stay, and
@@ -129,14 +136,20 @@ func (m *Mixer) Configure(cfg Config) error {
 	for i := range m.bus {
 		m.bus[i] = 1 << gainBits
 	}
+	m.low, m.dull = [audio.MaxBuses]lowPass{}, 0
+	m.top = lowTable(&m.tans, cfg.Rate)
 	m.Reset()
 	return nil
 }
 
-// Reset ends all voices at once and zeroes the counters. Sounds and bus gains stay.
+// Reset ends all voices at once and zeroes the counters. Sounds, and the gains and cutoffs of
+// the buses, stay.
 func (m *Mixer) Reset() {
 	clear(m.voices)
 	m.stats = audio.Stats{}
+	for i := range m.low {
+		m.low[i].s, m.low[i].e = [2][2]int64{}, [2][2]int64{}
+	}
 }
 
 // Load puts src in slot id, ending the voices that play what was there. The mixer keeps src, and
@@ -225,7 +238,20 @@ func (m *Mixer) Apply(cmds []audio.Cmd) {
 					}
 				}
 			}
+		case audio.OpLowPass:
+			if c.Bus < audio.MaxBuses && c.Cutoff >= 0 { // Not NaN either.
+				m.low[c.Bus].set(c.Cutoff, fade, m.top, &m.tans)
+				m.mark(c.Bus)
+			}
 		}
+	}
+}
+
+// mark keeps the bit of bus b in dull.
+func (m *Mixer) mark(b audio.Bus) {
+	m.dull &^= 1 << b
+	if m.low[b].on {
+		m.dull |= 1 << b
 	}
 }
 
@@ -378,10 +404,14 @@ func (m *Mixer) Mix(dst []audio.Frame) {
 		n := min(len(dst), blockLen)
 		acc := m.acc[:2*n]
 		clear(acc)
-		for i := range m.voices {
-			if v := &m.voices[i]; v.active {
-				m.voice(v, acc)
+		if m.dull == 0 {
+			for i := range m.voices {
+				if v := &m.voices[i]; v.active {
+					m.voice(v, acc)
+				}
 			}
+		} else {
+			m.dulled(acc)
 		}
 		for i := range dst[:n] {
 			l, r := acc[2*i]>>accBits, acc[2*i+1]>>accBits
@@ -392,6 +422,30 @@ func (m *Mixer) Mix(dst []audio.Frame) {
 			dst[i] = audio.NewFrame(int16(l), int16(r))
 		}
 		dst = dst[n:]
+	}
+}
+
+// dulled mixes a block into acc when some buses go through their low-pass filters: the voices
+// of the others straight into acc, and those of each dull bus into wet, then through its filter.
+func (m *Mixer) dulled(acc []int32) {
+	for i := range m.voices {
+		if v := &m.voices[i]; v.active && m.dull>>v.bus&1 == 0 {
+			m.voice(v, acc)
+		}
+	}
+	for b := range m.low {
+		if m.dull>>b&1 == 0 {
+			continue
+		}
+		wet := m.wet[:len(acc)]
+		clear(wet)
+		for i := range m.voices {
+			if v := &m.voices[i]; v.active && v.bus == audio.Bus(b) {
+				m.voice(v, wet)
+			}
+		}
+		m.low[b].run(wet, acc, &m.tans)
+		m.mark(audio.Bus(b))
 	}
 }
 

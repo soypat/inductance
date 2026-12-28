@@ -229,8 +229,8 @@ game view ── audio.List ──Submit──▶ audio.Player
 audio.Source (samples) ──Load──▶ audio.Player
 ```
 
-- **Commands are data, in batches.** `audio.Cmd` is 24 bytes without pointers: play, loop, set, stop,
-  bus gain. A frame costs a player two interface calls, however many sounds it has.
+- **Commands are data, in batches.** `audio.Cmd` is 28 bytes without pointers: play, loop, set, stop,
+  bus gain, bus low-pass. A frame costs a player two interface calls, however many sounds it has.
 - **The game names voices.** A command reaches a playing sound by a `Key` the game chose, so nothing
   has to come back from the audio thread. Loops are immediate mode: say every frame what should be
   heard, and a loop that lost its voice comes back by itself.
@@ -1033,7 +1033,9 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
   World triangles go through `render/raster`: integer subpixel edge functions under the top-left
   fill rule, a caller-owned integer depth buffer per band, flat or vertex colour, no floats. Painting
   in bands or tiles gives the same pixels as painting at once. It writes through the same `Target`
-  method set as kui's software painter, so world and UI share each band buffer.
+  method set as kui's software painter, so world and UI share each band buffer. Where the band is 32-bit
+  pixels in memory, as on desktop and web, `raster.Painter` paints the same pixels in 33 to 65% of the
+  time (section 24). It is a sink as the rasterizer is, and `Rasterizer.Resume` goes on over what it painted.
 - **Conventions, shared by both backends.** `render.Camera` and `render.Transform` are plain,
   backend-neutral data, so a game moves between backends unchanged.
   - World: right-handed, Z up (section 7). View space looks down −Z with +Y up the screen.
@@ -2017,21 +2019,22 @@ revisit it. Changing one follows section 1 like any other change and updates its
   Worlds larger than a window need a field per sector with portals between them, as Supreme
   Commander 2 does. *Revisit when* the chunk tier is built.
 - **Physics is laws, not a game.** `physics` holds units and the laws between them: energy,
-  momentum, weight, turning (inertia, angular momentum, centripetal force), drag, blast scaling,
-  materials. `physics/projectile` holds rounds, their filler and fragments, flight with drop and
-  drag, and the plates that stop them. `physics/materialconst` holds what is known of real
-  materials: data sheets of solids, and the densities of air and water and the speed of sound in
-  air. None knows health, classes or stagger: a game turns energy and what passed a plate into those
-  (zombies' `shooter`). A collision there is only what two bodies exchange (`Stick`, the inelastic
-  one); finding who hits whom stays in the sim and `grid`. Recoil has none of it: a weapon deals one
-  damage per armour class, and its projectiles fall with gravity and feel no drag. Measured by
-  zombies on the i5-12400F, wall time: `Flight.Step` 68 ns, `Drop` 14 ns, `Behind` 8 ns. *Revisit
-  when* a second game uses them: what only one game uses goes back to it.
+  momentum, weight, turning (inertia, angular momentum, centripetal force), drag, blast scaling, the
+  pressure of a blast (after Kinney and Graham) and its loudness in decibels, materials.
+  `physics/projectile` holds rounds, their filler and fragments, flight with drop and drag, and the
+  plates that stop them. `physics/materialconst` holds what is known of real materials: data sheets
+  of solids, and the densities of air and water and the speed of sound in air. None knows health,
+  classes or stagger: a game turns energy and what passed a plate into those (zombies' `shooter`). A
+  collision there is only what two bodies exchange (`Stick`, the inelastic one); finding who hits
+  whom stays in the sim and `grid`. Recoil has none of it: a weapon deals one damage per armour
+  class, and its projectiles fall with gravity and feel no drag. Measured by zombies on the
+  i5-12400F, wall time: `Flight.Step` 68 ns, `Drop` 14 ns, `Behind` 8 ns. *Revisit when* a second
+  game uses them: what only one game uses goes back to it.
 - **Data sheets in small integer units, motion in `fix.Q`.** Named types: `Mass` (mg, `int32`),
-  `Length` (µm), `Area` (µm²), `Energy` (mJ, `int64`), `Inertia` (g·mm², `int64`), `Density`
-  (g/m³), `Areal` (g/m²). Speeds, spins, distances, forces and momenta are `fix.Q` in m/s, rad/s,
-  m, N, N·s and N·m·s, as they come from the sim and go back to it. *Revisit when* something
-  heavier than 2 t or longer than 2 km needs a data sheet.
+  `Length` (µm), `Area` (µm²), `Energy` (mJ, `int64`), `Inertia` (g·mm², `int64`), `Pressure` (Pa,
+  `int64`), `Density` (g/m³), `Areal` (g/m²). Speeds, spins, distances, forces and momenta are
+  `fix.Q` in m/s, rad/s, m, N, N·s and N·m·s, as they come from the sim and go back to it. *Revisit
+  when* something heavier than 2 t or longer than 2 km needs a data sheet.
 - **Float64 only in `physics.Material`, its sheets in `physics/materialconst`, and
   `projectile.Armour`.** They work out armour limits from material properties; a game writes the
   results down as integers, and a test compares them within 3%. A lockstep sim must not call them:
@@ -2200,6 +2203,39 @@ revisit it. Changing one follows section 1 like any other change and updates its
   "Automatic" still settled at 216 lines in that heavy fight, at 12.7 and 10.9 ms where it had
   ended at 15.0 and 15.1. *Revisit when* a profile names `Span`, a microcontroller profile names
   int64 arithmetic, or Go's wasm gets threads.
+- **Pixels in memory have a painter of their own.** `raster.Painter` fills what a `Rasterizer` with a
+  depth buffer does, bit for bit, but knows no `Target`: one loop tests, shades and stores. It needs
+  what a microcontroller's display does not give, 32-bit pixels in memory, and 4 B more for each 16 by 8
+  of them (10 KB at 768×432, 29 KB at 1280×720). So the `Rasterizer` stays for all other targets, and a
+  program links only what it uses. What makes it fast, by what recorded frames of zombies' village took
+  in Go wasm (7,900 triangles, 74% of which show no pixel, 990,000 pixels tested and 350,000 passed):
+  - Each block of 16 by 8 pixels keeps a depth that nothing in it is beyond, and that of a pixel known to
+    be far. Most hidden triangles then cost a few comparisons: 1,700 of 7,000 get to their edges, and
+    360,000 pixels are tested. With the single loop: 8.3 ms becomes 3.5.
+  - Go's wasm goes through a jump table at every jump that is not to the next block. Edges are 64-bit
+    fixed point with one addition per row, two attributes share a plane of 64 bits, and runs of 32 pixels
+    or more go four at a time with a choice in place of a branch: 2.8 ms.
+  - Triangles whose planes may leave the attribute range, those over 16,384 pixels across and slivers
+    with a clamped gradient, are clamped where the ends of a row say so.
+
+  | Paint of recorded frames, `Rasterizer` → `Painter`, ms | 432 lines | 600 lines | 720 lines |
+  |---|---|---|---|
+  | Village, Go wasm | 7.9 → 2.7 | 12.0 → 4.1 | 15.5 → 5.2 |
+  | Building, Go wasm | 7.8 → 3.7 | 12.6 → 5.4 | 16.5 → 6.9 |
+  | Village, native, one thread | 3.1 → 1.5 | | 6.3 → 3.2 |
+  | Building, native, one thread | 3.2 → 2.0 | | 6.8 → 4.4 |
+
+  Measured and not kept: pointers without bounds checks in the pixel loops (no change), four at a time
+  for runs from 8 pixels on (slower), blocks looked at also for triangles up to 32 by 16 pixels (slower),
+  and the exact farthest depth of a block, worked out again when something was painted there (a quarter
+  of the time for paint; now the first far pixel ends the search). *Revisit when* Go's wasm gets SIMD, or
+  `Bins` is to paint tiles with it, for which it needs a stride.
+- **The vertex stage has a short way for vertices in view.** Most are, and of them nothing can leave its
+  range, so they are projected at once, with no clamps. Go's wasm calls its runtime for every `min` and
+  `max` of floats, so the others use comparisons. The triangles are the same, bit for bit. In wasm the
+  village takes 1.0 ms instead of 3.2 and 1.5 instead of 5.2 in its worst frame. Not kept: quads that say
+  which axis they face, so that those facing away are not transformed (3 to 5% of a frame), and to test
+  the box of a whole mesh against what is painted (12% of the vertices are in hidden ones).
 - **Games ship Go's wasm; TinyGo's is measured.** Zombies' web client builds with TinyGo 0.46
   (`-target=wasm -opt=2 -no-debug`) without a changed line: 3.3 MB against 8.7 (1.3 against 2.5
   gzipped). It joined a server and played, and its log replays clean. With the faster rasterizer
@@ -2228,6 +2264,30 @@ revisit it. Changing one follows section 1 like any other change and updates its
     copy of the slot per voice, 56 B.
 
   *Revisit when* high rates alias audibly, or mixing shows in a microcontroller's profile.
+- **A bus can be dulled, not only quieted.** `List.SetLowPass(bus, hz)` cuts what lies above hz by
+  12 dB an octave, gliding there over `FadeMs` in equal steps of pitch; 0 ends it. Hearing lost to
+  a blast, or heard through a wall, loses the high notes first, which a gain cannot do. Recoil has
+  one low-pass for every sound (`snd_filter`, through OpenAL's EFX:
+  `Recoil: rts/System/Sound/OpenAL/Sound.cpp`); here each bus has its own, so the ringing of the
+  ears plays clear on a bus of its own.
+  - *The Go mixer* sums a dull bus's voices apart and runs them through a state-variable filter in
+    the trapezoidal form of Zavalishin and Simper, which stays steady while its cutoff moves. Its
+    coefficients come from a table of semitones made at `Configure`, and move a little every frame
+    while the cutoff glides, so the mixer still uses no floats per sample. Each integrator carries
+    the part of a step below a unit to the next, or at low cutoffs it never settles: a sound that
+    ends leaves silence to the bit. Turning a filter on or off fades over a block. Levels are
+    within 0.01 dB of a Butterworth filter's.
+  - *Cost.* The Mixer is 1.9 KB larger (filters 896 B, table 488 B, a block of the bus 512 B), a
+    command 4 B larger, and a `mix.Player`'s queue at least 16 commands, as starting sends every
+    bus's gain and cutoff. With no dull bus, mixing costs one comparison per 64 frames: within
+    0.02% of the instructions it took before. A dull bus costs about 140 instructions a frame
+    natively and 260 in Go's wasm, whatever its number of voices: some 0.15% of a core at 48 kHz.
+  - *soundweb* puts a `BiquadFilterNode` between the bus and the compressor only while it has a
+    cutoff. Going back to none, the cutoff rises to half the rate, where the filter changes
+    nothing, and only then is the node taken out, so it does not click.
+
+  *Revisit when* a game wants sounds dulled one by one, as a wall between the listener and each
+  source does: a cutoff per voice costs per voice, not per bus.
 - **oto is an output, not the interface.** One oto player reads the mixer. oto's own interface
   has one `io.Reader` per sound, and its mixer uses maps, goroutines and condition variables. On
   Linux with PulseAudio the adapter allocates about 2 small objects per read, 188 a second (3 KB),
