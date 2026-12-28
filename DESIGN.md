@@ -1884,7 +1884,9 @@ revisit it. Changing one follows section 1 like any other change and updates its
 - **Catch-up is the game's.** `Inbox` gives what waits; folding a backlog and letting go of a silent
   seat's buttons are rules of game feel. Zombies takes one control a tick, folds all but 2 of more
   than 5 waiting by OR-ing their buttons, and lets go of buttons after 20 ticks without a control.
-  *Revisit when* a second game repeats those rules: they become a tier of `lockstep` above `Inbox`.
+  Since 2026-12-28 those numbers are in a kit that shooters share outside the engine, with how to fold
+  and to let go as methods of the game's control. *Revisit when* a game that is no shooter repeats
+  them: they become a tier of `lockstep` above `Inbox`.
 - **A full inbox drops the oldest.** A held control matters most when new, and a flooding peer
   drops only its own controls. Recoil drops a flooder's oldest waiting packets the same way.
   *Revisit when* a game needs every control, as a turn-based one does.
@@ -2217,6 +2219,11 @@ revisit it. Changing one follows section 1 like any other change and updates its
     or more go four at a time with a choice in place of a branch: 2.8 ms.
   - Triangles whose planes may leave the attribute range, those over 16,384 pixels across and slivers
     with a clamped gradient, are clamped where the ends of a row say so.
+  - `Painter.Hides` answers the same question for what a program paints over the picture afterwards,
+    such as smoke or marks on walls: whether what is painted stands before a box of pixels at a depth.
+    It reads the blocks, looks at pixels only where a block does not say, and takes no memory. In
+    zombies' worst play at 600 lines in Go wasm, where most of 327 marks are behind something, they went
+    from 2.8 to 0.9 ms and strings of smoke from 1.4 to 0.5, with the same pixels.
 
   | Paint of recorded frames, `Rasterizer` → `Painter`, ms | 432 lines | 600 lines | 720 lines |
   |---|---|---|---|

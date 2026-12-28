@@ -156,6 +156,18 @@ func (p *Painter) Fill(t *Triangle) {
 	}
 }
 
+// Hides reports whether what is painted so far hides everything that is no nearer than near in the
+// pixels from column x0 up to x1 and from row y0 up to y1 of the screen: none of them, as far as they
+// are the painter's, is beyond near. What is painted over the picture afterwards, such as smoke or a
+// mark on a wall, asks it to leave out what cannot show. It answers for whole blocks, so it may say
+// no where only pixels beside the asked ones are far. Depths may have come nearer behind its back,
+// as after [Rasterizer.Resume], but not farther.
+func (p *Painter) Hides(x0, y0, x1, y1 int, near uint16) bool {
+	x0, x1 = max(x0-p.x0, 0), min(x1-p.x0, p.w)
+	y0, y1 = max(y0-p.y0, 0), min(y1-p.y0, p.h)
+	return x0 >= x1 || y0 >= y1 || p.hides(x0, y0, x1, y1, uint32(near))
+}
+
 // hides reports whether everything painted so far hides what is no nearer than near and within these pixels.
 func (p *Painter) hides(x0, y0, x1, y1 int, near uint32) bool {
 	c0, c1 := x0>>blockX, (x1-1)>>blockX

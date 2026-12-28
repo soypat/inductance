@@ -158,6 +158,63 @@ func TestResume(t *testing.T) {
 	}
 }
 
+// TestHides checks that a Painter says of what stands before something that it hides it, never of what does not, and
+// that it knows of what a Rasterizer painted nearer behind its back.
+func TestHides(t *testing.T) {
+	const w, h, y0 = 64, 40, 16 // A band that begins at row 16 of the screen.
+	wall := func(x0, y0, x1, y1 int32, z uint16) [2]Triangle {
+		v := func(x, y int32) Vertex { return Vertex{X: px(int(x)), Y: px(int(y)), Z: z} }
+		return [2]Triangle{{V: [3]Vertex{v(x0, y0), v(x1, y0), v(x0, y1)}}, {V: [3]Vertex{v(x1, y0), v(x1, y1), v(x0, y1)}}}
+	}
+	tests := []struct {
+		name           string
+		x0, y0, x1, y1 int // On the screen.
+		near           uint16
+		want           bool
+	}{
+		{"behind the wall", 4, 20, 28, 36, 5000, true},
+		{"as near as the wall", 4, 20, 28, 36, 1000, true},
+		{"before the wall", 4, 20, 28, 36, 999, false},
+		{"beside the wall", 40, 20, 60, 36, 5000, false},
+		{"half beside it", 20, 20, 44, 36, 5000, false},
+		{"behind what a Rasterizer painted later", 48, 40, 64, 48, 5000, true}, // It looks at the depths where it has to.
+		{"before what a Rasterizer painted later", 48, 40, 64, 48, 500, false},
+		{"a block of which a part is free", 32, 24, 48, 32, 5000, false},
+		{"at the very back", 40, 20, 60, 36, Far, true},
+		{"out of the band", 4, 0, 28, 16, 0, true},
+		{"nothing", 10, 20, 10, 30, 0, true},
+	}
+	for _, tt := range tests {
+		depth := make([]uint16, w*h)
+		var p Painter
+		p.Reset(make([]uint32, w*h), w, h, 0, y0, depth, make([]uint32, Blocks(w, h)))
+		for _, tri := range wall(0, 16, 32, 40, 1000) {
+			p.Fill(&tri)
+		}
+		var r Rasterizer
+		r.Resume(newCanvas(w, h), 0, y0, depth)
+		for _, late := range [][2]Triangle{wall(48, 40, 64, 48, 1000), wall(32, 24, 40, 32, 1000)} {
+			for _, tri := range late {
+				r.Fill(&tri)
+			}
+		}
+		got := p.Hides(tt.x0, tt.y0, tt.x1, tt.y1, tt.near)
+		if got != tt.want {
+			t.Errorf("%s: hides %v, want %v", tt.name, got, tt.want)
+		}
+		if !got {
+			continue
+		}
+		for y := max(tt.y0-y0, 0); y < min(tt.y1-y0, h); y++ {
+			for x := max(tt.x0, 0); x < min(tt.x1, w); x++ {
+				if depth[y*w+x] > tt.near {
+					t.Fatalf("%s: hidden, but pixel %d, %d is at %d", tt.name, x, y, depth[y*w+x])
+				}
+			}
+		}
+	}
+}
+
 func TestPainterPanics(t *testing.T) {
 	tests := []struct {
 		name               string
