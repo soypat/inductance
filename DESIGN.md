@@ -66,10 +66,10 @@ The engine is split the way kui is (section 15):
 
 | Tier | Holds | Allocates | Depends on |
 |---|---|---|---|
-| Leaf packages (`fix`, `rng`, `render/raster`, `profile`) | One number family or algorithm over caller-owned memory, with no engine types | Never | Standard library |
+| Leaf packages (`fix`, `rng`, `render/raster`, `profile`, `physics`, `physics/projectile`) | One number family, algorithm or body of physical laws over caller-owned memory, with no engine types | Never | Standard library, lower leaf packages |
 | Root package | Vocabulary only: handles, commands, events, the draw list, HAL and runtime interfaces, the error enum | Never | Standard library, leaf packages, geometry |
-| Heapless implementations (a `*2go`-style package; `lockstep`, `arena`, `grid`, `audio/mix`, `audio/synth`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
-| Runtime packages | The full engine: sim, view, renderer front end, scheduler | Never after `Configure` | Root, heapless tier |
+| Heapless implementations (a `*2go`-style package; `lockstep`, `arena`, `grid`, `audio/mix`, `audio/synth`, `ui`) | Small, obviously correct implementations of the root interfaces: queues, grids, pools, the reference layout of buffers | Never after `Configure` | Root |
+| Runtime packages (`render/rendersoft`, `ui/uisoft`) | The full engine: sim, view, renderer front end, scheduler | Never after `Configure` | Root, heapless tier |
 | Tools (`lockstep/audit`, `lockstep/locksteptest`) | What reads sim state by its type: layout checks, diffs, log replay, test twins | Freely; they use reflection | Any tier above |
 | `bindings` module (separate `go.mod`) | Adapters to third parties: wgpu-native, browser WebGPU, GLFW, DOM, oto, Web Audio, TinyGo display and input drivers | As the third party does | Root, the third party |
 
@@ -78,7 +78,7 @@ Rules:
 - The core module builds with no cgo, under both gc and TinyGo. Only `bindings` touches cgo or
   platform SDKs, the way pute keeps its WebGPU backend in its own module.
 - The core module's only dependencies are our own pure-Go libraries:
-  - kui (UI, section 15);
+  - kui (UI, section 15), its root package only: the game picks kui's implementations;
   - geometry (`github.com/soypat/geometry`, float math), with its one dependency, `chewxy/math32`;
   - intrusive (`github.com/soypat/intrusive`, the LAOT arena of section 9), which has none.
 
@@ -86,12 +86,13 @@ Rules:
   cost (section 1). intrusive's cost is in section 24.
 - Each tier is testable alone, from the bottom up (AGENTS.MD tiers). A heapless implementation is
   the reference that fancier ones are fuzzed against.
-- Leaf packages sit below every tier, like lneto's protocol packages: anything may import them and
-  they import nothing of the engine. Fixed-point numbers live in `fix`, not in the root package.
+- Leaf packages sit below every tier, like lneto's protocol packages: anything may import them, and
+  they import only other leaf packages, without cycles (`physics` builds on `fix`, and
+  `physics/projectile` on both). Fixed-point numbers live in `fix`, not in the root package.
 - Errors are `inductance.Error`, a small `uint8` enum of constants named by a `stringer` table, so
   they never allocate, as in kui and lneto: `ErrConfig`, `ErrCapacity`, `ErrBound`, `ErrFormat`,
   `ErrVersion`, `ErrChecksum`, and more as subsystems need them. Leaf packages keep their own
-  errors, as they import nothing of the engine.
+  errors, as they import nothing above the leaves.
 - Tools run in tests, on servers and offline, never inside a tick or a frame, and only on desktop
   targets: TinyGo's reflection is partial.
 
@@ -1108,17 +1109,42 @@ Its structure is the template for the engine's package tiers (section 2):
   focus, text editing and painting, driven by `Configure`, `Step(now, events)`, `Events()`,
   `Paint(drawList)` and `Errors()`.
 - `kuibatch`: turns a `DrawList` into instanced quads and a glyph atlas, in chunks handed to a `Sink`.
+- `kuisoft`: paints a `DrawList` on the CPU, any region at a time, into a `kui.TargetCPU`.
 - `bindings`: adapters to GLFW, wgpu, GL, the DOM, fonts and layout engines, in their own module.
 
-What the engine takes directly:
+**The core imports only kui's root package**, the UI's vocabulary as `render.DrawList` is the
+world's: `Event`, `DrawList`, `Rect`, `Handle`, `FontFace`, `LayoutEngine`, `Tree`, `Request`, and
+the painting interfaces `Painter`, `PainterCPU` and `TargetCPU` with `Diff`. The event queue, the
+scene and its widgets and the painters (`kui2go`, `kuiscene`, `gesture`, `kuisoft`, `kuibatch`)
+are the game's choice, handed in through those interfaces. A game may also write a `DrawList`
+itself, with no scene at all. What the core misses in kui's root is added there first.
 
-- **Input vocabulary.** Platform drivers build `kui.Event`s with an `EventBuilder` and write them into
-  a `kui2go.EventSPSC`; the engine drains it once per frame.
-- **The UI draw list** is drawn after the world through `kuibatch` on the same WebGPU device. On the
-  software backend, kui's CPU painter (`paint/soft`) paints it into each band after the world
-  rasterizer (section 14.6) has.
-- **Routing.** The UI sees input first; whatever it does not consume goes to world input (picking,
-  camera, selection). UI events become commands; UI never writes the sim.
+```
+ platform input ──EventBuilder──► kui2go.EventSPSC (the game's)
+                                       │ DrainEvents(evs)
+                          ui.Router.Split(uiEvs, worldEvs, evs, taker)
+                        ┌──────────────┴───────────────┐
+              kuiscene.Step, or the game's code    controls → commands → sim
+                        │ Paint(&list)
+                  kui.DrawList ──► kui.Painter.Paint: ui/uisoft.Overlay on the CPU, or a GPU painter
+```
+
+- **Routing, `ui.Router`.** The UI sees input first and the world gets what the UI does not take,
+  as in Recoil, where RmlUi and the Lua widgets see a press before camera and selection do, and
+  the receiver that takes it keeps the pointer until release (`rts/Game/UI/MouseHandler.cpp`).
+  `Split` asks the game's UI through `ui.Taker` (`TakesPointer`, `TakesKeys`; a kuiscene answers
+  with `HitTest` and `Focus`) and writes each event to the caller's UI or world slice, or both
+  for window events. A press is held per pointer source until released, so a thumb on an
+  on-screen stick and a finger aiming at the world are routed apart; `Grab` (a modal menu) and
+  `Locked` (a locked pointer) are the game's policy. 4 bytes, no allocation. UI events become
+  commands; the UI never writes the sim.
+- **Painting.** `kui.Painter` (`Paint(l) error`) is where every painter agrees: what differs, the
+  surface and its size, is set up on the concrete type, so a game holds one Painter and picks
+  the CPU, the GPU or both where it sets up. `ui/uisoft.Overlay` is the CPU one for
+  `rendersoft.Screen`: it keeps a copy of the last list, finds with `kui.Diff` the regions where
+  the new one paints differently, clears and repaints only those with a `kui.PainterCPU`
+  (`kuisoft.Painter`) and sends only their rows with `Screen.Overlay`. On a microcontroller there
+  is no overlay: the game calls `PaintAt` on each band after the world (section 14.6).
 
 Lessons the engine copies wherever they apply:
 
@@ -1623,8 +1649,10 @@ revisit it. Changing one follows section 1 like any other change and updates its
   10 KB more flash, a second `Stage`'s scratch and one goroutine stack; it is built, not yet run on
   hardware. *Revisit when* lists overflow from imbalance, for example when clipping piles up in
   one lane: lanes would then take blocks of a shared buffer.
-- **`raster.Image` is RGBA8 only.** kui-use's `soft.Image` would serve, but it is not published.
-  *Revisit when* it is, so the world and the UI share one image type.
+- **`raster.Image` is RGBA8 only.** It is a `kui.TargetCPU`, as `raster.Target` has the same
+  methods (`kui.Color` is `color.NRGBA`), so world and UI paint into the same images. kui's
+  `kuisoft.Image` adds RGB565 and monochrome pages for displays. *Revisit when* the world
+  rasterizer must paint straight into a display's RGB565 band.
 - **`par` is a copy of pute's.** The engine depends only on kui and geometry (section 2). It uses
   only the standard library and no engine types, like a leaf, but spawns its goroutines and
   allocates in `Configure`, like a runtime package. It differs from pute's in two places, both for
@@ -1987,6 +2015,32 @@ revisit it. Changing one follows section 1 like any other change and updates its
 - **A field covers one rectangle.** A streamed world would resolve its window chunk by chunk.
   Worlds larger than a window need a field per sector with portals between them, as Supreme
   Commander 2 does. *Revisit when* the chunk tier is built.
+- **Physics is laws, not a game.** `physics` holds units and the laws between them: energy,
+  momentum, drag, blast scaling, materials. `physics/projectile` holds rounds, their filler and
+  fragments, flight with drop and drag, and the plates that stop them. Neither knows health,
+  classes or stagger: a game turns energy and what passed a plate into those (zombies'
+  `shooter`). A collision there is only what two bodies exchange (`Stick`, the inelastic one);
+  finding who hits whom stays in the sim and `grid`. Recoil has none of it: a weapon deals one
+  damage per armour class, and its projectiles fall with gravity and feel no drag. Measured by
+  zombies on the i5-12400F, wall time: `Flight.Step` 68 ns, `Drop` 14 ns, `Behind` 8 ns.
+  *Revisit when* a second game uses them: what only one game uses goes back to it.
+- **Data sheets in small integer units, motion in `fix.Q`.** Named types: `Mass` (mg, `int32`),
+  `Length` (µm), `Area` (µm²), `Energy` (mJ, `int64`), `Density` (g/m³), `Areal` (g/m²). Speeds,
+  distances and momentum are `fix.Q` in m/s, m and N·s, as they come from the sim and go back to
+  it. *Revisit when* something heavier than 2 t or longer than 2 km needs a data sheet.
+- **Float64 only in `physics.Material` and `projectile.Armour`.** They work out armour limits from
+  material properties; a game writes the results down as integers, and a test compares them
+  within 3%. A lockstep sim must not call them: the Go spec lets a compiler fuse `x*y + z`, which
+  arm64 and `GOAMD64=v3` do and 386 and wasm do not, so two machines may differ by a bit.
+  *Revisit when* a game has to work out armour at run time, for example from mod data: then the
+  formulas move to `fix`, or every product is rounded with an explicit `float64(…)` and tables
+  are checked by hash on 386 and wasm.
+- **Physics saturates.** Overflow gives the largest value, never wraps or panics, as data sheets
+  may come from mods (`MulDiv`, `Root`, `Momentum`, `Sheet` are tested at their limits).
+  *Revisit when* a caller needs to tell a saturated result from a real one.
+- **One drag coefficient per round.** `Flight.Step` takes the relaxation length per step, so a
+  caller may vary it with speed. *Revisit when* a game shoots beyond about 600 m, where drag near
+  the speed of sound matters: then a table by Mach number.
 - **Desktop present path: WebGPU, and a GL 3.3 core blit for the cubes example.** `presentwgpu`
   shows frames as section 14.6 says. `presentgl` uploads the image into a texture with
   `TexSubImage2D` and blits it with `BlitFramebuffer`, nearest filtering, flipping y: one copy of
@@ -2068,8 +2122,23 @@ revisit it. Changing one follows section 1 like any other change and updates its
   the first one, for still pictures. *Revisit when* a microcontroller display presents frames: it
   composes band by band, which `Memory`'s whole frame does not.
 - **The overlay is an image.** `rendersoft.Screen.Overlay` takes a `raster.Image` the screen's size, so
-  any painter, kui's software painter or a game's own, fills it, and only the rows that changed are
-  uploaded. *Revisit when* a game's HUD is kui: kuiwgpu can paint it on the GPU, on the same device.
+  any painter, `ui/uisoft.Overlay` or a game's own, fills it, and only the rows that changed are
+  uploaded. *Revisit when* a game wants its UI on the GPU: a `kui.Painter` with kuiwgpu on
+  presentwgpu's device, once kuiwgpu uses wgpu's heapless API.
+- **UI through kui's root, painted where it changed.** The core imports only kui's root; kui
+  gained `Painter`, `PainterCPU`, `TargetCPU` and `Diff` there, and `kui2go/kuisoft`, moved from
+  kui-use, which was never published. `ui.Router` is 4 bytes and one `Taker` call per pointer or
+  key event. `ui/uisoft.Overlay` holds the overlay (4 bytes per screen pixel), a copy of the
+  last list (44 bytes per command and its text) and 16 damage regions, the caller's or made once;
+  `Paint` allocates nothing. A HUD shaped as zombies' at 1920×1080 (40 lines of text, 6 bars, a
+  crosshair) with one number changing per frame costs 0.30 Mcycles natively and 1.2 Mcycles in
+  Go's wasm and sends 30 rows; repainting everything, as a HUD drawn by hand each frame does,
+  costs 18 and 42 Mcycles and sends 1,080. A whole repaint goes to blending through
+  `raster.Image.Span` (44%, its `over` divides by 255), clearing the image (21%) and sending
+  rows (23%); it happens on the first frame, a resize or a new screen. Under TinyGo, kuiscene
+  allocates per frame (32 allocations in its widget frame test), which the core never links.
+  *Revisit when* resizes or new screens come often enough for whole repaints to show in a
+  profile, or a game wants its UI on the GPU.
 - **The rasterizer, measured.** Single-threaded at 768×432 on the i5-12400F, in user-space
   cycles (section 18). `Flat`, `Smooth` and `FlatNoDepth` fill 240 random triangles about a third
   of the screen on a side. `Busy` is shaped as a busy indoor view of the zombies game: 8,800

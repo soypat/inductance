@@ -4,3 +4,5 @@ github.com/soypat/geometry v0.0.0-20261223210445-4e117f0564c8 h1:pV0tdo3urmx0r85
 github.com/soypat/geometry v0.0.0-20261223210445-4e117f0564c8/go.mod h1:8sjIu2Uy3XSHX8MxxCENgMmActBY3KnZa5+c71Gvxp4=
 github.com/soypat/intrusive v0.0.0-20261225163807-171b16e14bd8 h1:J9IwfMtFY5LL3w3fhyRCbOPrVCQDkXAuKyIdQCXnR3M=
 github.com/soypat/intrusive v0.0.0-20261225163807-171b16e14bd8/go.mod h1:k0SQOfui8ufmx4mGlXx9Tkmbye+cX8jlR/tmGjJJP5M=
+github.com/soypat/kui v0.0.0-20261227145659-04f06d0fbf61 h1:i5w6tFaF/2y4HswLJMD5nbwqT12C1EQt9thYVIxedwM=
+github.com/soypat/kui v0.0.0-20261227145659-04f06d0fbf61/go.mod h1:2R3DkqUJw3wrc6bsDHZ8heWfhUgD/B6PB1ipruRuzvI=
