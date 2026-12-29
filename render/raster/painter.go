@@ -250,9 +250,11 @@ func (s *shading) planes(t *Triangle, a, b, c *Vertex, area int64) {
 	tr := tri{v: [3]Vertex{*a, *b, *c}, area: area, ox: int64(a.X >> SubBits), oy: int64(a.Y >> SubBits)}
 	const half = 1 << (attrBits - 1)
 	s.z = tr.plane(int64(a.Z), int64(b.Z), int64(c.Z))
-	s.smooth = t.Smooth
+	s.smooth, s.flat = t.Smooth, packed(t.Color)
+	if s.smooth && a.Color == b.Color && b.Color == c.Color { // One colour all over: the same pixels for less.
+		s.smooth, s.flat = false, packed(a.Color)
+	}
 	if !s.smooth {
-		s.flat = packed(t.Color)
 		s.zg = plane{(s.z.base + half) << 32, s.z.gx << 32, s.z.gy << 32}
 		s.wild = s.z.wild()
 		return

@@ -77,6 +77,13 @@ func TestPainterAsRasterizer(t *testing.T) {
 			}
 			return t
 		}},
+		// Smooth ones have the colour of their corners there, not their own.
+		{"one colour at all corners", 120, 64, 64, 200, func(rng *rand.Rand, w, h, i int) Triangle {
+			t := around(50)(rng, w, h, i)
+			t.V[1].Color, t.V[2].Color = t.V[0].Color, t.V[0].Color
+			t.Color = color.NRGBA{uint8(rng.Uint32()), uint8(rng.Uint32()), uint8(rng.Uint32()), 0}
+			return t
+		}},
 		// They leave no block full, so none hides another.
 		{"slivers", 60, 40, 40, 500, func(rng *rand.Rand, w, h, i int) Triangle {
 			t := around(30)(rng, w, h, i)
@@ -95,7 +102,9 @@ func TestPainterAsRasterizer(t *testing.T) {
 				tris := make([]Triangle, tt.n)
 				for i := range tris {
 					tris[i] = tt.next(rng, tt.w, tt.h, i)
-					tris[i].Color, tris[i].Smooth = tris[i].V[0].Color, rng.IntN(2) == 0
+					if tris[i].Smooth = rng.IntN(2) == 0; tris[i].Color == (color.NRGBA{}) {
+						tris[i].Color = tris[i].V[0].Color
+					}
 				}
 				for y := 0; y < tt.h; y += tt.bands {
 					const x = 3 // Of the band on the screen.
