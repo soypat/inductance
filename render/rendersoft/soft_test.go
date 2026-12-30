@@ -353,6 +353,47 @@ func TestDepth(t *testing.T) {
 	}
 }
 
+func TestLift(t *testing.T) {
+	const w, h = 64, 48
+	cam := render.Camera{Eye: ms3.Vec{Y: -30, Z: 6}, Up: ms3.Vec{Z: 1}, FovY: 0.5, Near: 0.2, Far: 100}
+	red := color.NRGBA{255, 0, 0, 255}
+	floor := item{quad(-8, -8, 8, 8, color.NRGBA{90, 90, 90, 255}), at(ms3.Vec{})}
+	board := item{quad(-8, -8, 8, 8, color.NRGBA{0, 0, 255, 255}), at(ms3.Vec{Z: 0.5})} // Above the floor: it hides what lies there.
+	mark := func(lift uint8) item {
+		m := quad(-2.3, -3.1, 3.7, 2.9, red) // In the plane of the floor, with corners of its own.
+		m.Lift = lift
+		return item{m, at(ms3.Vec{})}
+	}
+	reds := func(items ...item) (n int) {
+		dst, _ := paint(t, cam, w, h, true, items...)
+		for _, p := range dst.pix {
+			if p == red {
+				n++
+			}
+		}
+		return n
+	}
+	all := reds(mark(0))
+	if all == 0 {
+		t.Fatal("the mark is not in the picture")
+	}
+	tests := []struct {
+		name     string
+		items    []item
+		min, max int // Pixels of the mark that show.
+	}{
+		{"lifted, drawn first", []item{mark(3), floor}, all, all},
+		{"lifted, drawn last", []item{floor, mark(3)}, all, all},
+		{"not lifted, drawn last: the floor keeps pixels", []item{floor, mark(0)}, 0, all - 1},
+		{"lifted under a board: stays hidden", []item{floor, mark(3), board}, 0, 0},
+	}
+	for _, tt := range tests {
+		if got := reds(tt.items...); got < tt.min || got > tt.max {
+			t.Errorf("%s: %d pixels of the mark show, want %d to %d", tt.name, got, tt.min, tt.max)
+		}
+	}
+}
+
 // sinkScene returns a camera and items that cover a 53 by 41 screen with smooth and flat
 // meshes, near clipping, overlaps and depth ties.
 func sinkScene() (render.Camera, []item) {

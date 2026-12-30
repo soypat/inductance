@@ -37,6 +37,10 @@ type Mesh struct {
 	Radius float32
 	// TwoSided draws back faces too, for open surfaces seen from both sides.
 	TwoSided bool
+	// Lift draws the mesh that many steps of the depth buffer nearer than it lies, at any distance:
+	// for what lies on another surface, as a mark on a wall, which would else show through it in
+	// places. 3 is enough for what lies in the same plane. Zero draws the mesh where it lies.
+	Lift uint8
 }
 
 // Sink receives the triangles of a [Stage] and decides when and where they are filled. t is
@@ -68,6 +72,7 @@ type Stage struct {
 	frustum  ms3.Frustum
 	sx, sy   float32 // Subpixels per unit of normalized device coordinates, across and down.
 	guard    float32 // Guard band: vertices with |x| or |y| beyond guard·w are clipped.
+	lift     float32 // Mesh.Lift of the mesh being drawn.
 
 	clip []clipVert      // Clip-space position of each mesh vertex.
 	proj []raster.Vertex // Screen position of each mesh vertex that needs no clipping.
@@ -163,6 +168,7 @@ func (s *Stage) Draw(m *Mesh, t render.Transform, dst Sink) {
 		s.stats.Culled++
 		return
 	}
+	s.lift = float32(m.Lift)
 	s.place(m.Pos, ms3.MulMat4(s.viewProj, t.Mat4()))
 	smooth := m.Color != nil
 	for i := 0; i+2 < len(m.Index); i += 3 {
@@ -207,6 +213,7 @@ func (s *Stage) Draw(m *Mesh, t render.Transform, dst Sink) {
 func (s *Stage) place(pos []ms3.Vec, mvp ms3.Mat4) {
 	k := mvp.Array()
 	clip, proj, codes := s.clip[:len(pos)], s.proj[:len(pos)], s.code[:len(pos)]
+	bias := 0.5 - s.lift
 	for i := range pos {
 		p := &pos[i]
 		x := k[0]*p.X + k[1]*p.Y + k[2]*p.Z + k[3]
@@ -221,7 +228,8 @@ func (s *Stage) place(pos []ms3.Vec, mvp ms3.Mat4) {
 			q := &proj[i]
 			q.X = int32(float32(float32(float32(x*inv)+1)*s.sx) + 0.5)
 			q.Y = int32(float32(float32(1-float32(y*inv))*s.sy) + 0.5)
-			q.Z = uint16(float32(z*inv)*65534 + 0.5)
+			d := int32(float32(z*inv)*65534 + bias)
+			q.Z = uint16(d &^ (d >> 31)) // Not below zero, without a branch: in WebAssembly one costs more than this.
 			continue
 		}
 		v := clipVert{x, y, z, w}
@@ -389,7 +397,7 @@ func (s *Stage) outcode(v clipVert) uint16 {
 // guard-band planes.
 func (s *Stage) project(v clipVert) raster.Vertex {
 	inv := 1 / v.w
-	z := float32(v.z*inv)*65534 + 0.5
+	z := float32(v.z*inv)*65534 + 0.5 - s.lift
 	if z < 0 {
 		z = 0
 	} else if z > 65534 {
