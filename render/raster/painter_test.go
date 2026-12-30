@@ -115,10 +115,8 @@ func TestPainterAsRasterizer(t *testing.T) {
 					var p Painter
 					r.Reset(want, x, y, wantDepth)
 					p.Reset(got, tt.w, rows, x, y, depth, make([]uint32, Blocks(tt.w, rows)))
-					for i := range tris {
-						r.Fill(&tris[i])
-						p.Fill(&tris[i])
-					}
+					r.Fill(tris)
+					p.Fill(tris)
 					for i, k := range packedPixels(want) {
 						if k != 0 {
 							drawn++
@@ -140,8 +138,8 @@ func TestPainterAsRasterizer(t *testing.T) {
 // TestResume checks that a Rasterizer goes on over what a Painter painted, tested against its depths.
 func TestResume(t *testing.T) {
 	const w, h = 20, 10
-	flat := func(z uint16, k uint8) *Triangle {
-		return &Triangle{Color: color.NRGBA{k, k, k, 255}, V: [3]Vertex{{X: -px(w), Y: -px(h), Z: z}, {X: px(5 * w), Y: -px(h), Z: z}, {X: -px(w), Y: px(5 * h), Z: z}}}
+	flat := func(z uint16, k uint8) []Triangle {
+		return []Triangle{{Color: color.NRGBA{k, k, k, 255}, V: [3]Vertex{{X: -px(w), Y: -px(h), Z: z}, {X: px(5 * w), Y: -px(h), Z: z}, {X: -px(w), Y: px(5 * h), Z: z}}}}
 	}
 	tests := []struct {
 		name  string
@@ -171,9 +169,9 @@ func TestResume(t *testing.T) {
 // that it knows of what a Rasterizer painted nearer behind its back.
 func TestHides(t *testing.T) {
 	const w, h, y0 = 64, 40, 16 // A band that begins at row 16 of the screen.
-	wall := func(x0, y0, x1, y1 int32, z uint16) [2]Triangle {
+	wall := func(x0, y0, x1, y1 int32, z uint16) []Triangle {
 		v := func(x, y int32) Vertex { return Vertex{X: px(int(x)), Y: px(int(y)), Z: z} }
-		return [2]Triangle{{V: [3]Vertex{v(x0, y0), v(x1, y0), v(x0, y1)}}, {V: [3]Vertex{v(x1, y0), v(x1, y1), v(x0, y1)}}}
+		return []Triangle{{V: [3]Vertex{v(x0, y0), v(x1, y0), v(x0, y1)}}, {V: [3]Vertex{v(x1, y0), v(x1, y1), v(x0, y1)}}}
 	}
 	tests := []struct {
 		name           string
@@ -197,16 +195,11 @@ func TestHides(t *testing.T) {
 		depth := make([]uint16, w*h)
 		var p Painter
 		p.Reset(make([]uint32, w*h), w, h, 0, y0, depth, make([]uint32, Blocks(w, h)))
-		for _, tri := range wall(0, 16, 32, 40, 1000) {
-			p.Fill(&tri)
-		}
+		p.Fill(wall(0, 16, 32, 40, 1000))
 		var r Rasterizer
 		r.Resume(newCanvas(w, h), 0, y0, depth)
-		for _, late := range [][2]Triangle{wall(48, 40, 64, 48, 1000), wall(32, 24, 40, 32, 1000)} {
-			for _, tri := range late {
-				r.Fill(&tri)
-			}
-		}
+		r.Fill(wall(48, 40, 64, 48, 1000))
+		r.Fill(wall(32, 24, 40, 32, 1000))
 		got := p.Hides(tt.x0, tt.y0, tt.x1, tt.y1, tt.near)
 		if got != tt.want {
 			t.Errorf("%s: hides %v, want %v", tt.name, got, tt.want)
@@ -249,7 +242,7 @@ func TestPainterPanics(t *testing.T) {
 			}()
 			var p Painter
 			p.Reset(make([]uint32, tt.pix), tt.w, tt.h, 0, 0, make([]uint16, tt.depth), make([]uint32, tt.blocks))
-			p.Fill(&Triangle{V: [3]Vertex{{X: tt.x}, {X: 100}, {Y: 100}}})
+			p.Fill([]Triangle{{V: [3]Vertex{{X: tt.x}, {X: 100}, {Y: 100}}}})
 		})
 	}
 }

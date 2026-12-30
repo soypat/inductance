@@ -260,7 +260,8 @@ func (p *binPainter) Run(w, lo, hi int) {
 		wk.tile.Fill(b.bg)
 		wk.r.Reset(&wk.tile, x, y, wk.depth)
 		for _, ref := range b.refs[b.start[t]:b.start[t+1]] {
-			wk.r.Fill(&b.lists[ref>>laneBits].tris[ref&(1<<laneBits-1)])
+			i := ref & (1<<laneBits - 1)
+			wk.r.Fill(b.lists[ref>>laneBits].tris[i : i+1])
 		}
 	}
 }

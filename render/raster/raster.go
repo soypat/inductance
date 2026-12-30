@@ -145,13 +145,16 @@ func (r *Rasterizer) Flat(a, b, c Vertex, col color.NRGBA) {
 	}
 }
 
-// Fill fills t now, with [Rasterizer.Smooth] or [Rasterizer.Flat]. t is only read during the
-// call. With Fill, a Rasterizer is a sink that fills triangles as they come.
-func (r *Rasterizer) Fill(t *Triangle) {
-	if t.Smooth {
-		r.Smooth(t.V[0], t.V[1], t.V[2])
-	} else {
-		r.Flat(t.V[0], t.V[1], t.V[2], t.Color)
+// Fill fills tris now, in order, each with [Rasterizer.Smooth] or [Rasterizer.Flat]. tris is only
+// read, during the call. With Fill, a Rasterizer is a sink that fills triangles as they come.
+func (r *Rasterizer) Fill(tris []Triangle) {
+	for i := range tris {
+		t := &tris[i]
+		if t.Smooth {
+			r.Smooth(t.V[0], t.V[1], t.V[2])
+		} else {
+			r.Flat(t.V[0], t.V[1], t.V[2], t.Color)
+		}
 	}
 }
 

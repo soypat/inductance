@@ -43,16 +43,23 @@ type Mesh struct {
 	Lift uint8
 }
 
-// Sink receives the triangles of a [Stage] and decides when and where they are filled. t is
-// valid during the call only: copy what you keep.
+// Sink receives the triangles of a [Stage] in batches and decides when and where they are filled.
 type Sink interface {
-	Fill(t *raster.Triangle)
+	// Fill takes tris, which come after those of earlier calls. They are only read, and valid
+	// during the call only: copy what you keep.
+	Fill(tris []raster.Triangle)
 }
+
+// DefaultBatch is the Config.Batch that zero stands for.
+const DefaultBatch = 32
 
 // Config sizes a [Stage].
 type Config struct {
 	Width, Height int // Screen size in pixels, at most 65536.
 	MaxVertices   int // Vertex count of the largest Mesh, at most 65536.
+	// Batch is the most triangles handed to a Sink in one call, which the Stage gathers in 56 bytes
+	// each. Zero is DefaultBatch, 1.8 KB. Where RAM is scarce, 8 take 448 bytes.
+	Batch int
 }
 
 // Stats counts what a Stage did since its last Begin.
@@ -64,9 +71,10 @@ type Stats struct {
 	Emitted   int // Triangles handed to the Sink.
 }
 
-// Stage is the software vertex stage. It keeps no triangles: everything it makes goes to the
-// Sink given to Draw. Its scratch holds 34 bytes per vertex of the largest mesh, allocated by
-// Configure. A Stage is used by one goroutine at a time.
+// Stage is the software vertex stage. It keeps no triangles beyond a call: everything Draw or
+// Submit makes has gone to their Sink, in batches, when they return. Its scratch holds 34 bytes per
+// vertex of the largest mesh and 56 per triangle of a batch, allocated by Configure. A Stage is
+// used by one goroutine at a time.
 type Stage struct {
 	viewProj ms3.Mat4
 	frustum  ms3.Frustum
@@ -79,7 +87,8 @@ type Stage struct {
 	code []uint16        // Outcode of each mesh vertex.
 
 	poly  [2][maxPoly]polyVert // Polygons while clipping.
-	tri   raster.Triangle      // Handed to the Sink. A field, so that passing it never allocates.
+	tris  []raster.Triangle    // The batch: Config.Batch triangles, of which the first n wait for the Sink.
+	n     int
 	stats Stats
 }
 
@@ -113,10 +122,10 @@ const (
 
 const numPlanes = 6 // Clip planes, in the order of their outcode bits from clipNear.
 
-// Configure sizes the stage for a screen and its meshes. It allocates the vertex scratch,
-// reusing the previous one when large enough.
+// Configure sizes the stage for a screen and its meshes. It allocates the scratch for vertices and
+// the batch, reusing the previous ones when large enough.
 func (s *Stage) Configure(cfg Config) error {
-	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.MaxVertices <= 0 || cfg.MaxVertices > 1<<16 {
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.MaxVertices <= 0 || cfg.MaxVertices > 1<<16 || cfg.Batch < 0 {
 		return inductance.ErrConfig
 	}
 	// Projected coordinates must stay within the rasterizer's: (1+guard)·SubPixel·size/2 <=
@@ -131,10 +140,18 @@ func (s *Stage) Configure(cfg Config) error {
 		s.proj = make([]raster.Vertex, n)
 		s.code = make([]uint16, n)
 	}
+	batch := cfg.Batch
+	if batch == 0 {
+		batch = DefaultBatch
+	}
+	if cap(s.tris) < batch {
+		s.tris = make([]raster.Triangle, batch)
+	}
 	*s = Stage{
 		clip:  s.clip[:n],
 		proj:  s.proj[:n],
 		code:  s.code[:n],
+		tris:  s.tris[:batch],
 		sx:    float32(raster.SubPixel*cfg.Width) / 2,
 		sy:    float32(raster.SubPixel*cfg.Height) / 2,
 		guard: float32(guard),
@@ -157,6 +174,33 @@ func (s *Stage) Stats() Stats { return s.stats }
 // Draw hands the visible front-facing triangles of m, placed by t, to dst, in index order. A
 // mesh with more vertices than Config.MaxVertices panics.
 func (s *Stage) Draw(m *Mesh, t render.Transform, dst Sink) {
+	s.draw(m, t, dst)
+	s.flush(dst)
+}
+
+// flush hands dst the triangles that wait in the batch. Kept out of next, so that next is inlined.
+//
+//go:noinline
+func (s *Stage) flush(dst Sink) {
+	if s.n > 0 {
+		dst.Fill(s.tris[:s.n])
+		s.stats.Emitted += s.n
+		s.n = 0
+	}
+}
+
+// next returns the place in the batch of one more triangle, for the caller to set all of. It hands
+// the batch to dst first when it is full.
+func (s *Stage) next(dst Sink) *raster.Triangle {
+	if s.n == len(s.tris) {
+		s.flush(dst)
+	}
+	s.n++
+	return &s.tris[s.n-1]
+}
+
+// draw is Draw that leaves the last triangles waiting in the batch, for flush.
+func (s *Stage) draw(m *Mesh, t render.Transform, dst Sink) {
 	if len(m.Pos) > len(s.clip) {
 		panic("rendersoft: mesh has more vertices than Config.MaxVertices")
 	}
@@ -196,15 +240,14 @@ func (s *Stage) Draw(m *Mesh, t render.Transform, dst Sink) {
 			s.stats.BackFaces++
 			continue
 		}
-		s.tri.V = [3]raster.Vertex{*a, *b, *c}
-		if s.tri.Smooth = smooth; smooth {
-			s.tri.V[0].Color, s.tri.V[1].Color, s.tri.V[2].Color = m.Color[ia], m.Color[ib], m.Color[ic]
-			s.tri.Color = color.NRGBA{}
+		tri := s.next(dst)
+		tri.V = [3]raster.Vertex{*a, *b, *c}
+		if tri.Smooth = smooth; smooth {
+			tri.V[0].Color, tri.V[1].Color, tri.V[2].Color = m.Color[ia], m.Color[ib], m.Color[ic]
+			tri.Color = color.NRGBA{}
 		} else {
-			s.tri.Color = m.Face[i/3]
+			tri.Color = m.Face[i/3]
 		}
-		s.stats.Emitted++
-		dst.Fill(&s.tri)
 	}
 }
 
@@ -247,17 +290,18 @@ func (s *Stage) Submit(l *render.DrawList, meshes []Mesh, poses render.Poses, ds
 	s.submit(l, 0, l.Len(), meshes, poses, dst)
 }
 
-// submit is Submit for items lo up to hi of l.
+// submit is Submit for items lo up to hi of l. Meshes share batches.
 func (s *Stage) submit(l *render.DrawList, lo, hi int, meshes []Mesh, poses render.Poses, dst Sink) {
 	items := l.Items()
 	for i := lo; i < hi; {
 		end := min(l.Run(i), hi)
 		m := &meshes[items[i].Key().Mesh()]
 		for _, it := range items[i:end] {
-			s.Draw(m, poses.Pose(it.Slot()), dst)
+			s.draw(m, poses.Pose(it.Slot()), dst)
 		}
 		i = end
 	}
+	s.flush(dst)
 }
 
 // clipTriangle clips the triangle of m with vertex indices idx against the planes marked in
@@ -273,25 +317,27 @@ func (s *Stage) clipTriangle(m *Mesh, idx [3]uint16, planes uint16, face color.N
 		return
 	}
 	smooth := m.Color != nil
-	in, out := s.poly[0][:0], s.poly[1][:0]
-	for _, i := range idx {
+	in, out := s.poly[0][:], s.poly[1][:]
+	n := len(idx) // Vertices of the polygon in in.
+	for k, i := range idx {
 		v := polyVert{clipVert: s.clip[i]}
 		if smooth {
 			col := m.Color[i]
 			v.r, v.g, v.b = float32(col.R), float32(col.G), float32(col.B)
 		}
-		in = append(in, v)
+		in[k] = v
 	}
 	for p := range numPlanes {
 		if planes&(clipNear<<p) == 0 {
 			continue
 		}
-		out = clipPolygon(out[:0], in, p, s.guard)
+		n = writeClipPolygon(out, in[:n], p, s.guard)
 		in, out = out, in
-		if len(in) < 3 {
+		if n < 3 {
 			return // Nothing of the triangle lies inside this plane.
 		}
 	}
+	in = in[:n]
 	var pv [maxPoly]raster.Vertex
 	for i := range in {
 		pv[i] = s.project(in[i].clipVert)
@@ -300,12 +346,14 @@ func (s *Stage) clipTriangle(m *Mesh, idx [3]uint16, planes uint16, face color.N
 		}
 	}
 	for i := 1; i+1 < len(in); i++ {
-		s.emit(dst, pv[0], pv[i], pv[i+1], face, smooth)
+		*s.next(dst) = raster.Triangle{V: [3]raster.Vertex{pv[0], pv[i], pv[i+1]}, Color: face, Smooth: smooth}
 	}
 }
 
-// clipPolygon appends to dst the part of polygon src on the inside of plane p.
-func clipPolygon(dst, src []polyVert, p int, guard float32) []polyVert {
+// writeClipPolygon writes to dst the part of polygon src on the inside of plane p and returns how
+// many vertices it has: at most one more than src, which is convex. dst must have room for them and
+// not overlap src.
+func writeClipPolygon(dst, src []polyVert, p int, guard float32) (n int) {
 	prev := src[len(src)-1]
 	dPrev := dist(p, &prev.clipVert, guard)
 	for _, cur := range src {
@@ -314,17 +362,19 @@ func clipPolygon(dst, src []polyVert, p int, guard float32) []polyVert {
 			// Always cut from the inside vertex toward the outside one: the neighbour sharing
 			// this edge walks it the other way, and must get the very same point.
 			if dPrev >= 0 {
-				dst = append(dst, lerp(&prev, &cur, dPrev/(dPrev-dCur)))
+				dst[n] = lerp(&prev, &cur, dPrev/(dPrev-dCur))
 			} else {
-				dst = append(dst, lerp(&cur, &prev, dCur/(dCur-dPrev)))
+				dst[n] = lerp(&cur, &prev, dCur/(dCur-dPrev))
 			}
+			n++
 		}
 		if dCur >= 0 {
-			dst = append(dst, cur)
+			dst[n] = cur
+			n++
 		}
 		prev, dPrev = cur, dCur
 	}
-	return dst
+	return n
 }
 
 // dist returns the signed distance of v inside clip plane p: negative outside. Its sign agrees
@@ -429,12 +479,6 @@ func toCoord(f float32) int32 {
 // toByte rounds an interpolated colour channel.
 func toByte(f float32) uint8 { return uint8(min(max(f+0.5, 0), 255)) }
 
-func (s *Stage) emit(dst Sink, a, b, c raster.Vertex, face color.NRGBA, smooth bool) {
-	s.tri = raster.Triangle{V: [3]raster.Vertex{a, b, c}, Color: face, Smooth: smooth}
-	s.stats.Emitted++
-	dst.Fill(&s.tri)
-}
-
 // List is the store-per-frame [Sink]: it keeps a frame's triangles, 56 bytes each, in a buffer
 // the caller owns, and fills them into each band. It never grows: a full list drops triangles
 // and counts them. The zero value holds nothing; Reset it with a buffer.
@@ -459,22 +503,18 @@ func (l *List) Clear() {
 	l.dropped = 0
 }
 
-// Fill implements [Sink]: it keeps a copy of t, or counts a drop when the list is full.
-func (l *List) Fill(t *raster.Triangle) {
-	if len(l.tris) == cap(l.tris) {
-		l.dropped++
-		return
-	}
-	l.tris = append(l.tris, *t)
+// Fill implements [Sink]: it keeps copies of the first of tris that fit and counts the rest as
+// dropped.
+func (l *List) Fill(tris []raster.Triangle) {
+	held := len(l.tris)
+	n := copy(l.tris[held:cap(l.tris)], tris)
+	l.tris = l.tris[:held+n]
+	l.dropped += len(tris) - n
 }
 
 // Paint fills the kept triangles into the band or tile that r was Reset to, a [raster.Rasterizer]
-// or a [raster.Painter], in the order received.
-func (l *List) Paint(r Sink) {
-	for i := range l.tris {
-		r.Fill(&l.tris[i])
-	}
-}
+// or a [raster.Painter], in the order received and in one call.
+func (l *List) Paint(r Sink) { r.Fill(l.tris) }
 
 // Len returns how many triangles the list holds.
 func (l *List) Len() int { return len(l.tris) }

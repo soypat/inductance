@@ -21,8 +21,9 @@ type StagesConfig struct {
 // pixels do not depend on the number of workers. [Bins] paints a frame's lanes of [List]s that
 // way, on the same pool.
 //
-// Each worker has its own Stage, 34 bytes per vertex of the largest mesh. Meshes and poses are
-// read by all workers at once, so the Poses must allow concurrent reads, as a PoseTable does.
+// Each worker has its own Stage: 34 bytes per vertex of the largest mesh and 56 per triangle of
+// Config.Batch. Meshes and poses are read by all workers at once, so the Poses must allow concurrent
+// reads, as a PoseTable does.
 type Stages struct {
 	stages []Stage
 	bounds []int // Per lane and one more: the first item of each lane.

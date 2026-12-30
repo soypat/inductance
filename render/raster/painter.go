@@ -83,8 +83,14 @@ func walkFrom(a, b *Vertex, py int) edgeWalk {
 	}
 }
 
-// Fill fills t now, as [Rasterizer.Fill] does. t is only read during the call.
-func (p *Painter) Fill(t *Triangle) {
+// Fill fills tris now, in order, as [Rasterizer.Fill] does. tris is only read, during the call.
+func (p *Painter) Fill(tris []Triangle) {
+	for i := range tris {
+		p.fill(&tris[i])
+	}
+}
+
+func (p *Painter) fill(t *Triangle) {
 	a, b, c := &t.V[0], &t.V[1], &t.V[2]
 	if !inRange(*a) || !inRange(*b) || !inRange(*c) {
 		panic("raster: vertex beyond MaxCoord")

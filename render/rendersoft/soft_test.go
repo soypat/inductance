@@ -4,6 +4,7 @@ import (
 	"image/color"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/soypat/geometry/ms3"
@@ -292,9 +293,10 @@ func TestClipShared(t *testing.T) {
 			} else if da < 0 {
 				inside = edge[1]
 			}
-			out := clipPolygon(nil, edge[:], p, guard)
+			var out [maxPoly]polyVert
+			n := writeClipPolygon(out[:], edge[:], p, guard)
 			var cuts []polyVert
-			for _, v := range out {
+			for _, v := range out[:n] {
 				if v != inside {
 					cuts = append(cuts, v)
 				}
@@ -460,6 +462,76 @@ func TestSinks(t *testing.T) {
 			if got.pix[i] != want.pix[i] || got.writes[i] != want.writes[i] {
 				t.Fatalf("%s: pixel (%d, %d) is %v written %d times, want %v written %d times",
 					tt.name, i%w, i/w, got.pix[i], got.writes[i], want.pix[i], want.writes[i])
+			}
+		}
+	}
+}
+
+// batches is a Sink that keeps the triangles of each call apart.
+type batches [][]raster.Triangle
+
+func (b *batches) Fill(tris []raster.Triangle) { *b = append(*b, slices.Clone(tris)) }
+
+// TestBatch checks that a Sink gets the same triangles in the same order for any Config.Batch, in
+// full batches but for the last, and all of them by the time Draw or Submit returns.
+func TestBatch(t *testing.T) {
+	const w, h = 53, 41
+	cam, items := sinkScene()
+	var meshes []Mesh
+	var poses render.PoseTable
+	var dl render.DrawList
+	dl.Reset(make([]render.Item, len(items)))
+	for i, it := range items {
+		meshes = append(meshes, *it.m)
+		poses.Curr = append(poses.Curr, it.t)
+		dl.Add(render.NewKey(0, 0, render.MeshID(i)), uint32(i))
+	}
+	poses.Prev = poses.Curr
+	tests := []struct {
+		batch, want int // Config.Batch and the most triangles of a call, zero for an error.
+	}{
+		{1, 1}, {7, 7}, {0, DefaultBatch}, {4096, 4096}, {-1, 0},
+	}
+	var all []raster.Triangle // What the first case got.
+	for _, tt := range tests {
+		var st Stage
+		err := st.Configure(Config{Width: w, Height: h, MaxVertices: 1024, Batch: tt.batch})
+		if (err == nil) != (tt.want > 0) {
+			t.Fatalf("batch %d: error %v", tt.batch, err)
+		} else if err != nil {
+			continue
+		}
+		for _, submit := range []bool{false, true} {
+			var got []raster.Triangle
+			// take checks the calls that one Draw or Submit made.
+			take := func(calls batches) {
+				for i, tris := range calls {
+					if len(tris) == 0 || len(tris) > tt.want || len(tris) < tt.want && i < len(calls)-1 {
+						t.Errorf("batch %d, submit %v: call %d of %d has %d triangles", tt.batch, submit, i, len(calls), len(tris))
+					}
+					got = append(got, tris...)
+				}
+				if n := st.Stats().Emitted; n != len(got) {
+					t.Errorf("batch %d, submit %v: %d triangles arrived of %d emitted", tt.batch, submit, len(got), n)
+				}
+			}
+			st.Begin(cam.ViewProj(float32(w) / float32(h)))
+			if submit {
+				var b batches
+				st.Submit(&dl, meshes, &poses, &b)
+				take(b)
+			} else {
+				for _, it := range items {
+					var b batches
+					st.Draw(it.m, it.t, &b)
+					take(b)
+				}
+			}
+			if all == nil {
+				all = got
+			}
+			if len(got) == 0 || !slices.Equal(got, all) {
+				t.Errorf("batch %d, submit %v: %d triangles differ from the %d of batch 1", tt.batch, submit, len(got), len(all))
 			}
 		}
 	}

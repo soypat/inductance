@@ -1043,13 +1043,14 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
   - Matrices multiply column vectors: `MVP = Projection × View × Model`. geometry's `Mat4` stores
     rows, so the WebGPU backend uploads `m.Transpose().Array()`.
   - Front faces are counterclockwise seen from outside, as in glTF.
-- **The software vertex stage hands triangles to a pluggable sink.** `rendersoft.Stage` culls each mesh
+- **The software vertex stage hands batches of triangles to a pluggable sink.** `rendersoft.Stage` culls each mesh
   by its bounding sphere against the frustum, transforms every vertex once, rejects triangles
   wholly outside one plane, clips the rest, projects them to integer subpixels, culls back faces
-  and hands each triangle to a `rendersoft.Sink`. The stage never knows its sink, as lneto's
+  and hands them to a `rendersoft.Sink`, `Config.Batch` at a time. The stage never knows its sink, as lneto's
   `tcp.Handler` never knows its `tcp.Policy`: where triangles are kept is a choice per game and
   per platform, made without touching the stage. Its scratch is sized per vertex of the largest
-  mesh, at `Configure`. `Stage.Submit` consumes a frame's draw list: each item draws
+  mesh and per triangle of a batch, at `Configure`. A sink has all triangles when `Draw` or `Submit`
+  returns. `Stage.Submit` consumes a frame's draw list: each item draws
   `meshes[key.Mesh()]` at `poses.Pose(slot)`.
 - **On several workers, the vertex stage runs in lanes.** `rendersoft.Stages` gives each worker its own
   `Stage` and splits the draw list into lanes: runs of consecutive items of about equal work. Lane
@@ -1617,6 +1618,21 @@ revisit it. Changing one follows section 1 like any other change and updates its
   ⌊2²¹ / (16 · max(W, H))⌋ − 2 half-screens out, about 200 screen widths around a 320×240 screen,
   from `raster.MaxCoord` = 2²⁰ and 16 subpixels per pixel. *Revisit when* the rasterizer's
   coordinate range or subpixel precision changes.
+- **A `Sink` takes slices.** `Fill(tris []raster.Triangle)` replaced `Fill(t *raster.Triangle)`, an
+  interface call per triangle, and in `List.Paint` one per triangle and band. The stage gathers
+  `Config.Batch` triangles in scratch of its own, 56 B each: 32 by default (1.8 KB per worker), 8 for a
+  microcontroller (448 B). `List.Paint` hands over its whole list in one call and copies nothing. The
+  triangles and their order are the same, bit for bit. User-space cycles per triangle, medians of
+  synthetic scenes on an i5-12400F (bands: 27 of 768×16 pixels, most triangles outside each):
+
+  | Per triangle → batched | Go wasm | Native |
+  |---|---|---|
+  | `Stage` → `List`, meshes of 12 triangles | 495 → 481 | 282 → 253 |
+  | `Stage` → `List`, meshes of 192 triangles | 238 → 211 | 147 → 107 |
+  | `List.Paint` → `Rasterizer`, in bands | 224 → 192 | 69 → 60 |
+  | `List.Paint` → `Painter`, in bands | 120 → 114 | 38 → 36 |
+
+  *Revisit when* the copy from the batch into a `List` shows in a profile: the sink could lend its memory.
 - **Desktop and web draw with the software backend.** The WebGPU backend is deferred: what it adds
   is throughput (a CPU left free for the sim, which matters most in single-threaded wasm; effects
   heavy per pixel; energy), not capability. Its plan is kept in `local/webgpu-plan.md`. Only
