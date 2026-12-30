@@ -128,11 +128,26 @@ func TestStreamShortFile(t *testing.T) {
 	}
 }
 
-func TestAppendPCM(t *testing.T) {
-	got := AppendPCM(nil, []float32{0, 1, -1, 7, -7, float32(math.NaN())})
-	want := []byte{0, 0, 0xff, 0x7f, 1, 0x80, 0xff, 0x7f, 1, 0x80, 0, 0}
-	if !bytes.Equal(got, want) {
-		t.Errorf("got % x, want % x", got, want)
+func TestWritePCM(t *testing.T) {
+	inf := float32(math.Inf(1))
+	samples := []float32{0, 1, -1, 7, -7, float32(math.NaN()), inf, -inf, 0.5}
+	pcm := []byte{0, 0, 0xff, 0x7f, 1, 0x80, 0xff, 0x7f, 1, 0x80, 0, 0, 0xff, 0x7f, 1, 0x80, 0xff, 0x3f}
+	for _, tt := range []struct {
+		name    string
+		size, n int // Of dst, and the bytes written.
+		samples []float32
+	}{
+		{"it fits", len(pcm), len(pcm), samples},
+		{"room to spare", len(pcm) + 3, len(pcm), samples},
+		{"half a sample short", len(pcm) - 1, len(pcm) - 2, samples},
+		{"no room", 1, 0, samples},
+		{"nothing to write", 4, 0, nil},
+	} {
+		dst := bytes.Repeat([]byte{0xee}, tt.size)
+		want := append(slices.Clone(pcm[:tt.n]), dst[tt.n:]...)
+		if n := WritePCM(dst, tt.samples); n != tt.n || !bytes.Equal(dst, want) {
+			t.Errorf("%s: wrote %d bytes, % x, want %d, % x", tt.name, n, dst, tt.n, want)
+		}
 	}
 }
 

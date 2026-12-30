@@ -163,7 +163,7 @@ func (d *Drum) addHit(h *hit, tones int, left, right []float32, toLeft, toRight 
 			}
 		}
 		for i, x := range b {
-			x *= min(float32(h.now)*h.rise, 1) * min(float32(h.end-h.now)*fall, 1)
+			x *= atMost1(float32(h.now)*h.rise) * atMost1(float32(h.end-h.now)*fall)
 			left[i] += toLeft * x
 			right[i] += toRight * x
 			h.now++

@@ -69,7 +69,9 @@ func (t Transform) Lerp(b Transform, f float32) Transform {
 // A game may instead compute poses from its own state, for example converting a fixed-point
 // simulation's positions only for the instances it draws, which needs no table at all.
 type Poses interface {
-	Pose(slot uint32) Transform
+	// Poses sets dst[i] to the transform of the instance in slot items[i].Slot(). dst and items are
+	// equally long, the caller's and valid during the call only. A slot may come more than once.
+	Poses(dst []Transform, items []Item)
 }
 
 // PoseTable holds the transform of every slot at the last two simulation ticks, 64 bytes per
@@ -80,8 +82,13 @@ type PoseTable struct {
 	Alpha      float32 // Fraction of a tick past Prev: 0 draws Prev, 1 draws Curr.
 }
 
-// Pose implements [Poses].
-func (t *PoseTable) Pose(slot uint32) Transform { return t.Prev[slot].Lerp(t.Curr[slot], t.Alpha) }
+// Poses implements [Poses].
+func (t *PoseTable) Poses(dst []Transform, items []Item) {
+	for i, it := range items {
+		slot := it.Slot()
+		dst[i] = t.Prev[slot].Lerp(t.Curr[slot], t.Alpha)
+	}
+}
 
 // Camera is a perspective or orthographic camera. It is plain data owned by the view: orbiting,
 // panning and zooming are game policy that edits it.

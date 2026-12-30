@@ -296,6 +296,22 @@ func TestDrumFalls(t *testing.T) {
 	}
 }
 
+// What was in dst before does not sound, and a shorter dst holds the start of a longer one.
+func TestFillGuitarBody(t *testing.T) {
+	want := make([]float32, instrument.GuitarBodySize(rate))
+	instrument.FillGuitarBody(want, rate)
+	if low, high := slices.Min(want), slices.Max(want); !(low < high) {
+		t.Fatalf("a box that does not move: from %v to %v", low, high)
+	}
+	for _, n := range []int{0, 1, len(want) / 3, len(want)} {
+		got := slices.Repeat([]float32{7}, n)
+		instrument.FillGuitarBody(got, rate)
+		if !slices.Equal(got, want[:n]) {
+			t.Errorf("%d samples are not the first of %d", n, len(want))
+		}
+	}
+}
+
 func TestStrum(t *testing.T) {
 	notes := []synth.Note{{At: 10, Long: 5}, {At: 10, Long: 6, String: 1}, {At: 10, String: 3}, {At: 90}}
 	instrument.Strum(notes, 1000, 0.02)

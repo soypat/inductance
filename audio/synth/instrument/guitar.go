@@ -20,7 +20,7 @@ type GuitarConfig struct {
 	Sway  float32   // Of the hand on the frets: how far it bends notes that last, in half tones.
 	Gain  float32
 	Pan   float32 // From -1 for left to 1 for right: the other side gets quieter.
-	// Body is what AppendGuitarBody returns. It is lent and only read, so guitars may share it. Allocate makes one if it
+	// Body is what FillGuitarBody makes. It is lent and only read, so guitars may share it. Allocate makes one if it
 	// is nil, and Configure leaves the strings on nothing, which sounds like a harp.
 	Body []float32
 }
@@ -78,7 +78,8 @@ func (g *Guitar) Allocate(rate uint32, cfg GuitarConfig) error {
 		}
 	}
 	if cfg.Body == nil {
-		cfg.Body = AppendGuitarBody(nil, rate)
+		cfg.Body = make([]float32, GuitarBodySize(rate))
+		FillGuitarBody(cfg.Body, rate)
 	}
 	return g.Configure(rate, cfg, make([]float32, cfg.Size(rate)))
 }
@@ -183,21 +184,21 @@ var guitarModes = [...]synth.Mode{
 	{Hz: 3240, Q: 30, Gain: 0.8}, {Hz: 3890, Q: 28, Gain: -0.7}, {Hz: 4700, Q: 26, Gain: 0.6}, {Hz: 5900, Q: 24, Gain: -0.6},
 }
 
-// AppendGuitarBody appends what the box of a guitar makes of a knock on its bridge, as synth.String.Pluck takes it, to dst and
-// returns the extended slice: rate/8 samples.
-func AppendGuitarBody(dst []float32, rate uint32) []float32 {
-	at := len(dst)
-	dst = append(dst, make([]float32, rate/8)...)
-	b := dst[at:]
-	synth.Ring(b, rate, guitarModes[:])
+// GuitarBodySize returns how many samples the box of a guitar rings for: an eighth of a second.
+func GuitarBodySize(rate uint32) int { return int(rate / 8) }
+
+// FillGuitarBody fills dst with what the box of a guitar makes of a knock on its bridge, as synth.String.Pluck takes it. The
+// caller owns dst, of GuitarBodySize samples: with less, the box falls silent sooner.
+func FillGuitarBody(dst []float32, rate uint32) {
+	clear(dst)
+	synth.Ring(dst, rate, guitarModes[:])
 	// The knock itself goes through too, and a box moves more air below 650 Hz.
 	warm := 2 * math.Pi * 650 / float64(rate)
 	low, fall := 1.6*warm, math.Exp(-warm)
 	sum := 1.0
-	for i, x := range b {
+	for i, x := range dst {
 		sum += float64(x) + low
 		low *= fall
-		b[i] = float32(sum)
+		dst[i] = float32(sum)
 	}
-	return dst
 }

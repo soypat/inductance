@@ -87,16 +87,26 @@ func (c *Clip) ReadPCM(dst []byte, off uint32) (int, error) {
 	return copy(dst[:n], c.PCM[at:]), nil
 }
 
-// AppendPCM appends samples as 16-bit PCM and returns the extended slice. Samples outside
-// [-1, 1] are clamped, and one that is not a number is silence.
-func AppendPCM(dst []byte, samples []float32) []byte {
-	for _, x := range samples {
-		if x != x {
+// WritePCM writes samples to dst as 16-bit PCM, 2 bytes each, and returns the bytes written: less
+// than 2*len(samples) only where dst holds no more whole samples. Samples outside [-1, 1] are
+// clamped, and one that is not a number is silence.
+func WritePCM(dst []byte, samples []float32) (n int) {
+	fits := min(len(dst)/2, len(samples))
+	dst = dst[:2*fits]
+	for i, x := range samples[:fits] {
+		// In Go's WebAssembly min and max of floats are calls, so these are comparisons.
+		switch {
+		case x > 1:
+			x = 1
+		case x >= -1: // Most.
+		case x == x:
+			x = -1
+		default: // Not a number.
 			x = 0
 		}
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(int16(min(max(x, -1), 1)*32767)))
+		binary.LittleEndian.PutUint16(dst[2*i:], uint16(int16(x*32767)))
 	}
-	return dst
+	return len(dst)
 }
 
 // Frame is one stereo sample of an output, left in the low half. In memory that is interleaved

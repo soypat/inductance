@@ -111,7 +111,7 @@ func (s *Song) ReadPCM(dst []byte, off uint32) (n int, err error) {
 		for i := range k {
 			s.mixed[2*i], s.mixed[2*i+1] = s.left[i], s.right[i]
 		}
-		n = len(audio.AppendPCM(dst[:n], s.mixed[:2*k]))
+		n += audio.WritePCM(dst[n:], s.mixed[:2*k])
 	}
 	return n, nil
 }

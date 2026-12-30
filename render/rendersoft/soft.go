@@ -89,6 +89,7 @@ type Stage struct {
 	poly  [2][maxPoly]polyVert // Polygons while clipping.
 	tris  []raster.Triangle    // The batch: Config.Batch triangles, of which the first n wait for the Sink.
 	n     int
+	poses [poseBatch]render.Transform // Of the items that submit is at.
 	stats Stats
 }
 
@@ -100,6 +101,10 @@ type polyVert struct {
 	clipVert
 	r, g, b float32
 }
+
+// poseBatch is the most poses asked of a render.Poses in one call: 256 bytes of a Stage. More are no
+// faster.
+const poseBatch = 8
 
 // maxPoly bounds a clipped triangle: each of the six planes adds at most one vertex.
 const maxPoly = 3 + 6
@@ -283,23 +288,22 @@ func (s *Stage) place(pos []ms3.Vec, mvp ms3.Mat4) {
 }
 
 // Submit hands dst the triangles of every item of l, in list order: item i draws mesh
-// meshes[Key.Mesh()] placed by poses.Pose(Slot). Sort l first, so that each mesh is looked up
-// once per run. The software backend has no materials, since meshes carry their colours: it
-// ignores Key.Material and draws passes in list order. A mesh or slot out of range panics.
+// meshes[Key.Mesh()] where poses places it. Sort l first, so that passes are drawn in order and
+// the items of a mesh one after the other. The software backend has no materials, since meshes
+// carry their colours: it ignores Key.Material. A mesh or slot out of range panics.
 func (s *Stage) Submit(l *render.DrawList, meshes []Mesh, poses render.Poses, dst Sink) {
 	s.submit(l, 0, l.Len(), meshes, poses, dst)
 }
 
-// submit is Submit for items lo up to hi of l. Meshes share batches.
+// submit is Submit for items lo up to hi of l. Meshes share batches, of poses and of triangles.
 func (s *Stage) submit(l *render.DrawList, lo, hi int, meshes []Mesh, poses render.Poses, dst Sink) {
-	items := l.Items()
-	for i := lo; i < hi; {
-		end := min(l.Run(i), hi)
-		m := &meshes[items[i].Key().Mesh()]
-		for _, it := range items[i:end] {
-			s.draw(m, poses.Pose(it.Slot()), dst)
+	for items := l.Items()[lo:hi]; len(items) > 0; {
+		n := min(len(items), len(s.poses))
+		poses.Poses(s.poses[:n], items[:n])
+		for i, it := range items[:n] {
+			s.draw(&meshes[it.Key().Mesh()], s.poses[i], dst)
 		}
-		i = end
+		items = items[n:]
 	}
 	s.flush(dst)
 }

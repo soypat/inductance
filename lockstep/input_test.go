@@ -3,6 +3,7 @@ package lockstep
 import (
 	"bytes"
 	"errors"
+	"math"
 	"slices"
 	"testing"
 
@@ -16,6 +17,21 @@ type ctl struct {
 	Yaw, Pitch int16
 }
 
+// encode returns what e writes of in, which must fit in InputSize bytes. They are dirty before.
+func encode[C comparable](e *Encoder[C], in *Input[C]) []byte {
+	b := bytes.Repeat([]byte{0xee}, InputSize[C](len(in.Controls), len(in.Commands)))
+	n, err := e.Encode(b, in)
+	if err != nil {
+		panic(err)
+	}
+	return b[:n]
+}
+
+func commandBytes(c *inductance.Command) []byte {
+	b := make([]byte, CommandSize)
+	return b[:writeCommand(b, c)]
+}
+
 func randomCommand(r *rng.PCG32) inductance.Command {
 	return inductance.Command{
 		Kind: inductance.CommandKind(r.Uint32()), From: inductance.Seat(r.Uint32()), Options: uint8(r.Uint32()),
@@ -27,7 +43,7 @@ func randomCommand(r *rng.PCG32) inductance.Command {
 func TestCommandBytes(t *testing.T) {
 	c := inductance.Command{Kind: 0x1234, From: 7, Options: 0x80, Args: [3]int32{1, -1, 0x01020304}}
 	want := []byte{0x34, 0x12, 7, 0x80, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 4, 3, 2, 1}
-	if got := appendCommand(nil, &c); !bytes.Equal(got, want) || readCommand(want) != c {
+	if got := commandBytes(&c); !bytes.Equal(got, want) || readCommand(want) != c {
 		t.Errorf("got % x, want % x", got, want)
 	}
 }
@@ -66,7 +82,7 @@ func TestInputRoundTrip(t *testing.T) {
 				cmds[k] = randomCommand(&r)
 			}
 			in := Input[ctl]{Controls: cur, Commands: cmds[:n]}
-			b := enc.Append(nil, &in)
+			b := encode(&enc, &in)
 			if quiet := !forced && slices.Equal(cur, prev) && n == 0; quiet != (len(b) == 0) {
 				t.Fatalf("%d seats, tick %d: %d bytes, nothing new %v", seats, tick, len(b), quiet)
 			}
@@ -110,9 +126,9 @@ func TestInputWithoutControls(t *testing.T) {
 	}{
 		{"whole, at first", Input[struct{}]{Controls: none[:]}, []byte{inputWhole}},
 		{"nothing new", Input[struct{}]{Controls: none[:]}, nil},
-		{"a command", Input[struct{}]{Controls: none[:], Commands: []inductance.Command{cmd}}, append([]byte{inputCommands, 1}, appendCommand(nil, &cmd)...)},
+		{"a command", Input[struct{}]{Controls: none[:], Commands: []inductance.Command{cmd}}, append([]byte{inputCommands, 1}, commandBytes(&cmd)...)},
 	} {
-		b := enc.Append(nil, &tc.in)
+		b := encode(&enc, &tc.in)
 		if !bytes.Equal(b, tc.want) {
 			t.Errorf("%s: wrote % x, want % x", tc.name, b, tc.want)
 		}
@@ -125,6 +141,72 @@ func TestInputWithoutControls(t *testing.T) {
 	}
 }
 
+// Encode writes into dst alone. One byte too few and it writes nothing and forgets nothing: the next
+// payload is the one that did not fit. InputSize holds the longest payload, also where controls are
+// so tiny that all but one with their set take more than all.
+func TestEncodeCapacity(t *testing.T) {
+	testEncodeCapacity(t, 9, ctl{Yaw: 1})
+	testEncodeCapacity(t, 1, ctl{Yaw: 1})
+	testEncodeCapacity(t, 20, uint8(1))
+	testEncodeCapacity(t, MaxSeats, true)
+}
+
+func testEncodeCapacity[C comparable](t *testing.T, seats int, moved C) {
+	const guard = 0xee
+	all, one, most := make([]C, seats), make([]C, seats), make([]C, seats)
+	for i := range all {
+		all[i] = moved
+		if i > 0 {
+			most[i] = moved
+		}
+	}
+	one[seats-1] = moved
+	over := math.MinInt // Bytes that the longest payload takes beyond InputSize.
+	for _, tc := range []struct {
+		name     string
+		full     bool
+		controls []C
+		commands int
+	}{
+		{"whole", true, all, 0},
+		{"one control", false, one, 0},
+		{"all but one", false, most, 0},
+		{"commands alone", false, make([]C, seats), 3},
+		{"all but one and commands", false, most, 200}, // Their number takes two bytes.
+		{"whole and commands", true, all, 200},
+	} {
+		var enc Encoder[C]
+		last := make([]C, seats)
+		enc.Reset(last)
+		if encode(&enc, &Input[C]{Controls: make([]C, seats)}); tc.full {
+			enc.Full()
+		}
+		in := Input[C]{Controls: tc.controls, Commands: make([]inductance.Command, tc.commands)}
+		other := enc
+		want := encode(&other, &in)
+		clear(last) // The memory of both: enc has yet to write in.
+		over = max(over, len(want)-InputSize[C](seats, tc.commands))
+		if len(want) == 0 {
+			continue // All but one of one seat.
+		}
+
+		b := bytes.Repeat([]byte{guard}, len(want)+1)
+		for _, short := range []int{0, len(want) - 1} {
+			n, err := enc.Encode(b[:short], &in)
+			if n != 0 || !errors.Is(err, inductance.ErrCapacity) || bytes.Count(b, []byte{guard}) != len(b) {
+				t.Errorf("%T, %d seats, %s: in %d bytes of %d: wrote %d, %v", moved, seats, tc.name, short, len(want), n, err)
+			}
+		}
+		n, err := enc.Encode(b[:len(want)], &in)
+		if err != nil || !bytes.Equal(b[:n], want) || b[len(want)] != guard {
+			t.Errorf("%T, %d seats, %s: % x, %v, want % x", moved, seats, tc.name, b[:n], err, want)
+		}
+	}
+	if over != 0 {
+		t.Errorf("%T, %d seats: the longest payload takes %d bytes more than InputSize", moved, seats, over)
+	}
+}
+
 // payload builds a payload by hand: a first byte, a seat set, controls, commands and anything after.
 func payload(flags byte, set []byte, ctls []ctl, cmds []inductance.Command, extra ...byte) []byte {
 	b := append([]byte{flags}, set...)
@@ -134,7 +216,7 @@ func payload(flags byte, set []byte, ctls []ctl, cmds []inductance.Command, extr
 	if len(cmds) > 0 {
 		b = append(b, byte(len(cmds)))
 		for i := range cmds {
-			b = appendCommand(b, &cmds[i])
+			b = append(b, commandBytes(&cmds[i])...)
 		}
 	}
 	return append(b, extra...)
@@ -188,7 +270,7 @@ func TestDecodeRefuses(t *testing.T) {
 		{"fewer controls than seats named", true, payload(inputSome, []byte{1, 1}, []ctl{moved}, nil), inductance.ErrFormat},
 		{"a byte after the controls", true, payload(inputWhole, nil, held, nil, 0), inductance.ErrFormat},
 		{"no command counted", true, payload(inputCommands, nil, nil, nil, 0), inductance.ErrFormat},
-		{"a count in two bytes", true, append([]byte{inputCommands, 0x81, 0}, appendCommand(nil, &cmd)...), inductance.ErrFormat},
+		{"a count in two bytes", true, append([]byte{inputCommands, 0x81, 0}, commandBytes(&cmd)...), inductance.ErrFormat},
 		{"a command cut short", true, payload(inputCommands, nil, nil, three[:1])[:1+1+15], inductance.ErrFormat},
 		{"a byte after the commands", true, payload(inputCommands, nil, nil, three[:1], 0), inductance.ErrFormat},
 		{"more commands than it holds", true, payload(inputSome|inputCommands, []byte{0, 1}, []ctl{moved}, three), inductance.ErrCapacity},
@@ -237,9 +319,9 @@ func FuzzDecode(f *testing.F) {
 	c := inductance.Command{Kind: inductance.CommandGame, From: 2, Args: [3]int32{-1, 2, 3}}
 	var seed Encoder[ctl]
 	seed.Reset(slices.Clone(start))
-	f.Add(seed.Append(nil, &Input[ctl]{Controls: start}))
-	f.Add(seed.Append(nil, &Input[ctl]{Controls: moved, Commands: []inductance.Command{c, c}}))
-	f.Add(seed.Append(nil, &Input[ctl]{Controls: moved, Commands: []inductance.Command{c}}))
+	f.Add(encode(&seed, &Input[ctl]{Controls: start}))
+	f.Add(encode(&seed, &Input[ctl]{Controls: moved, Commands: []inductance.Command{c, c}}))
+	f.Add(encode(&seed, &Input[ctl]{Controls: moved, Commands: []inductance.Command{c}}))
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, b []byte) {
 		var (
@@ -250,7 +332,7 @@ func FuzzDecode(f *testing.F) {
 		dec.Reset(make([]ctl, seats), make([]inductance.Command, 0, 3))
 		enc.Reset(make([]ctl, seats))
 		first := &Input[ctl]{Controls: start}
-		if dec.Decode(enc.Append(nil, first), &in) != nil {
+		if dec.Decode(encode(&enc, first), &in) != nil {
 			t.Fatal("a whole input refused")
 		}
 		if dec.Decode(b, &in) != nil {
@@ -259,7 +341,7 @@ func FuzzDecode(f *testing.F) {
 		if len(b) > 0 && b[0]&inputWhole != 0 {
 			enc.Full()
 		}
-		if again := enc.Append(nil, &in); !bytes.Equal(again, b) {
+		if again := encode(&enc, &in); !bytes.Equal(again, b) {
 			t.Errorf("accepted % x, which encodes as % x", b, again)
 		}
 	})
@@ -275,7 +357,7 @@ func TestInputDoesNotAllocate(t *testing.T) {
 		out  Input[ctl]
 		cur  [seats]ctl
 		cmds [4]inductance.Command
-		buf  = make([]byte, 0, 256)
+		buf  = make([]byte, InputSize[ctl](seats, 4))
 	)
 	enc.Reset(make([]ctl, seats))
 	dec.Reset(make([]ctl, seats), make([]inductance.Command, 0, len(cmds)))
@@ -288,8 +370,11 @@ func TestInputDoesNotAllocate(t *testing.T) {
 			enc.Full()
 		}
 		in.Commands = cmds[:tick%len(cmds)]
-		buf = enc.Append(buf[:0], &in)
-		if err := dec.Decode(buf, &out); err != nil {
+		n, err := enc.Encode(buf, &in)
+		if err != nil {
+			panic(err)
+		}
+		if err := dec.Decode(buf[:n], &out); err != nil {
 			panic(err)
 		}
 	}); n != 0 {
@@ -308,29 +393,31 @@ func BenchmarkInput(b *testing.B) {
 			cur  [seats]ctl
 			cmds [4]inductance.Command
 			out  Input[ctl]
-			buf  = make([]byte, 0, 256)
+			buf  = make([]byte, InputSize[ctl](seats, len(cmds)))
 		)
 		enc.Reset(make([]ctl, seats))
 		dec.Reset(make([]ctl, seats), make([]inductance.Command, 0, len(cmds)))
 		in := Input[ctl]{Controls: cur[:], Commands: cmds[:n]}
-		dec.Decode(enc.Append(nil, &in), &out)
+		dec.Decode(encode(&enc, &in), &out)
 		tick := 0
 		next := func() {
 			tick++
 			cur[tick%seats].Yaw++
 			cur[(tick+3)%seats].Pitch++
 		}
-		b.Run("append/"+string(rune('0'+n)), func(b *testing.B) {
+		b.Run("encode/"+string(rune('0'+n)), func(b *testing.B) {
 			for b.Loop() {
 				next()
-				buf = enc.Append(buf[:0], &in)
+				if _, err := enc.Encode(buf, &in); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 		next()
 		enc.Full()
 		payloads := make([][]byte, 64) // Decoded in a ring, the first whole.
 		for i := range payloads {
-			payloads[i] = enc.Append(nil, &in)
+			payloads[i] = encode(&enc, &in)
 			next()
 		}
 		b.Run("decode/"+string(rune('0'+n)), func(b *testing.B) {

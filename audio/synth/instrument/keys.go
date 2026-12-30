@@ -139,7 +139,7 @@ func (k *Keys) addKey(n *key, left, right []float32, toLeft, toRight float32) (s
 			n.phase[i] = addWave(b, r.Wave, n.phase[i], n.step[i]+n.bend[i], r.Loud)
 		}
 		for i, x := range b {
-			x *= n.level * min(float32(n.now)*k.rise, 1) * min(float32(n.end-n.now)*k.fall, 1)
+			x *= n.level * atMost1(float32(n.now)*k.rise) * atMost1(float32(n.end-n.now)*k.fall)
 			left[i] += toLeft * x
 			right[i] += toRight * x
 			n.level *= k.keep

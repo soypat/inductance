@@ -60,7 +60,9 @@ func (d *Demo) Configure(p audio.Player) error {
 	d.list.Reset(make([]audio.Cmd, 0, 64))
 
 	clip := func(samples []float32) *audio.Clip {
-		return &audio.Clip{Fmt: audio.Format{Rate: rate, Frames: uint32(len(samples)), Channels: 1}, PCM: audio.AppendPCM(nil, samples)}
+		pcm := make([]byte, 2*len(samples))
+		audio.WritePCM(pcm, samples)
+		return &audio.Clip{Fmt: audio.Format{Rate: rate, Frames: uint32(len(samples)), Channels: 1}, PCM: pcm}
 	}
 	// One second holds whole waves, so it repeats without a seam.
 	humming := make([]float32, rate)

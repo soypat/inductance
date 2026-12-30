@@ -26,6 +26,14 @@ func (p *pair[T]) last() *T { return &p.both[p.turn] }
 func (p *pair[T]) idle() *T { return &p.both[p.turn^1] }
 func (p *pair[T]) swap()    { p.turn ^= 1 }
 
+// atMost1 returns the lesser of x and 1. In Go's WebAssembly min of floats is a call, too slow for every sample.
+func atMost1(x float32) float32 {
+	if x > 1 {
+		return 1
+	}
+	return x
+}
+
 // sides returns how loud each side is.
 func sides(pan float32) (left, right float32) { return min(1-pan, 1), min(1+pan, 1) }
 

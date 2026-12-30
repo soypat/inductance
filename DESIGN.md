@@ -714,7 +714,9 @@ Rules:
   commands; a tick with neither writes nothing. Controls are held outside the state, so the first
   input a reader sees must hold them all. The encoder is told (`Full`) after a keyframe, after a
   record the log refused, and when a peer joins, and a `lockstep.Decoder` refuses anything else as
-  a first input.
+  a first input. `Encode(dst, in)` writes into the caller's memory and never allocates: a `dst` too
+  short gives `ErrCapacity` and leaves the encoder as it was, and `lockstep.InputSize` says how many
+  bytes are always enough (8 seats of 8-byte controls and 4 commands: 130).
 - **One input, one payload.** The decoder accepts only what the encoder writes, so every payload it
   accepts encodes back to itself. The fuzzer checks this. Malformed bytes give `ErrFormat` and
   leave the decoder as it was.
@@ -903,17 +905,23 @@ visible instance, never grown, overflow counted.
 - **Cost.** 8 B per visible instance (80 KB at 10k, 4 KB at 500) and one sort per frame. The sort
   algorithm and its measurements: section 24.
 - **Poses are a pluggable seam.** CPU backends learn where an instance is through
-  `render.Poses.Pose(slot)`. `render.PoseTable` holds every slot's transform at the last two ticks
+  `render.Poses`: `Poses(dst, items)` sets the transform of each item. `render.PoseTable` holds every slot's transform at the last two ticks
   and interpolates by `alpha` exactly as the vertex shader does: linear position and scale, and a
   normalized linear interpolation of the rotation along the shorter arc.
 
   | Poses | Memory | Per drawn instance |
   |---|---|---|
   | `*render.PoseTable` | 64 B per slot: 160 KB for 2500 entities | An nlerp: one square root, about 20 flops |
-  | Game-defined, such as reading the fixed-point sim directly | None; converts only visible instances (section 7) | What the game computes, plus one interface call |
+  | Game-defined, such as reading the fixed-point sim directly | None; converts only visible instances (section 7) | What the game computes, plus an interface call for every 8 |
 
   Desktop games and the WebGPU backend use the table. A microcontroller game whose table would not
   fit uses its own `Poses`.
+
+  It takes items by the batch so that a game can share work among them, or a backend have them written
+  to its own memory, without a change of the interface. The software `Stage` asks for 8 at a time, in 256 B
+  of its own. In cycles that saves little, and only where a `Culler` left in what is not seen (i5-12400F,
+  wasm and native): 157 → 138 and 56 → 49 for an instance that `Stage` culls, 648 → 485 and 142 → 107 with a
+  `PoseTable`, and nothing measurable of the 1400 to 3000 of one that is drawn. Batches of 16 and 32 are no faster.
 
 ### 14.1 Culling and LOD
 
@@ -2330,6 +2338,15 @@ revisit it. Changing one follows section 1 like any other change and updates its
 
   A string costs about 8 ns a sample there, and a key with two waves 12. `soundweb` copies whole sounds, so in browsers it costs 0.4 s over the first 15 polls
   and 8 MB all the same. Samples are floats: a processor without an FPU needs clips. *Revisit when* one of those shows.
+- **No runtime call per sample.** `audio.WritePCM(dst, samples)` replaced `AppendPCM`, which grew a slice and clamped with
+  `min` and `max` for each sample, and `Keys` and `Drum` compare where they called `min`: of floats, Go's wasm calls its runtime
+  for it. The samples are the same, bit for bit, and it takes no memory. User-space cycles per sample, medians on an i5-12400F:
+
+  | Before → after | Go wasm | Native |
+  |---|---|---|
+  | Floats to 16-bit PCM | 86 → 13 | 6.7 → 0.6 |
+  | `Keys`, one key | 99 → 56 | 26 → 24 |
+  | `Drum`, one blow | 101 → 54 | 28 → 27 |
 - **The browser mixes by default.** `soundweb` keeps mixing off the page's one thread, so a slow
   frame is not heard. It costs a second implementation of the voice rules (490 lines), a float copy
   of every sound, streams included, and about ten JavaScript calls per sound started. The Go mixer runs

@@ -142,7 +142,7 @@ func play(t *testing.T, seed uint64, policies [toy.Players]toy.Policy, ticks, id
 		last  [toy.Players]toy.Cmd
 		ctl   [toy.Players]toy.Cmd
 		cmds  inductance.Commands
-		buf   []byte
+		buf   [256]byte
 		noise = [toy.Players]rng.PCG32{rng.New(seed + 100), rng.New(seed + 200)}
 		moves = rng.New(seed + 300)
 	)
@@ -163,7 +163,11 @@ func play(t *testing.T, seed uint64, policies [toy.Players]toy.Policy, ticks, id
 		in := toy.Input{Controls: ctl[:], Commands: cmds.All()}
 		s.Step(&in)
 		w.Observe(s.Tick, s.State(), &in)
-		if buf = enc.Append(buf[:0], &in); len(buf) > 0 && !l.Input(s.Tick, buf) {
+		n, err := enc.Encode(buf[:], &in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 && !l.Input(s.Tick, buf[:n]) {
 			enc.Full()
 		}
 		if s.Tick%30 == 0 {
@@ -352,8 +356,11 @@ func TestReplayHeld(t *testing.T) {
 		step := func(ctl [toy.Players]toy.Cmd, cmds []inductance.Command) {
 			in := toy.Input{Controls: ctl[:], Commands: cmds}
 			s.Step(&in)
-			if b := enc.Append(nil, &in); len(b) > 0 {
-				l.Input(s.Tick, b)
+			b := make([]byte, lockstep.InputSize[toy.Cmd](len(ctl), len(cmds)))
+			if n, err := enc.Encode(b, &in); err != nil {
+				t.Fatal(err)
+			} else if n > 0 {
+				l.Input(s.Tick, b[:n])
 			}
 		}
 		step(aim(100), nil) // Before the keyframe: what the replay starts from.

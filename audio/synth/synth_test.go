@@ -381,7 +381,9 @@ func TestSongRead(t *testing.T) {
 				break
 			}
 		}
-		if !bytes.Equal(audio.AppendPCM(nil, both), live) {
+		pcm := make([]byte, 2*len(both))
+		audio.WritePCM(pcm, both)
+		if !bytes.Equal(pcm, live) {
 			t.Errorf("read %s it is another", name)
 		}
 		if n := s.Read(left, right); n != 0 {
@@ -430,7 +432,8 @@ func TestSongAllocatesNothing(t *testing.T) {
 
 func BenchmarkString(b *testing.B) {
 	var s synth.String
-	how, body := nail, instrument.AppendGuitarBody(nil, rate)
+	how, body := nail, make([]float32, instrument.GuitarBodySize(rate))
+	instrument.FillGuitarBody(body, rate)
 	if err := s.Configure(rate, -12, make([]float32, synth.StringSize(rate, -12))); err != nil {
 		b.Fatal(err)
 	}

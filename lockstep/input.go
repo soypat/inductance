@@ -23,6 +23,19 @@ type Input[C comparable] struct {
 // sender, its options and its three arguments, little endian.
 const CommandSize = 16
 
+// InputSize returns the bytes that hold any payload of an input of that many seats and at most that
+// many commands: what [Encoder.Encode] needs.
+func InputSize[C comparable](seats, commands int) int {
+	var zero C
+	control := int(unsafe.Sizeof(zero))
+	// Every control, or a set and all controls but one, which is longer if they are tiny.
+	size := 1 + max(seats*control, (seats+7)/8+(seats-1)*control)
+	if commands > 0 {
+		size += uvarintLen(uint64(commands)) + commands*CommandSize
+	}
+	return size
+}
+
 // The first byte of a payload.
 const (
 	inputWhole    = 1 << iota // Every seat's control follows.
@@ -46,11 +59,11 @@ const MaxSeats = int(inductance.Host)
 // A control is written as its bytes in memory; peers are little endian.
 type Encoder[C comparable] struct {
 	last []C  // Controls as last written, one per seat.
-	full bool // The next Append writes every control.
+	full bool // The next Encode writes every control.
 }
 
 // Reset makes e write inputs of len(last) seats, 1 to MaxSeats, keeping the controls last written
-// in last, which the caller owns. The next Append writes every control. It writes nothing to last.
+// in last, which the caller owns. The next Encode writes every control. It writes nothing to last.
 func (e *Encoder[C]) Reset(last []C) error {
 	if len(last) < 1 || len(last) > MaxSeats {
 		return inductance.ErrConfig
@@ -59,74 +72,81 @@ func (e *Encoder[C]) Reset(last []C) error {
 	return nil
 }
 
-// Full makes the next Append write every control, whether it changed or not, as the first input
+// Full makes the next Encode write every control, whether it changed or not, as the first input
 // a reader sees must hold them all. Call it after logging a keyframe, after a record a Log
 // refused, and when a peer joins.
 func (e *Encoder[C]) Full() { e.full = true }
 
-// Append appends the payload of in to b and returns it. It panics if in has another number of
-// seats than e, which is the caller's to keep.
-func (e *Encoder[C]) Append(b []byte, in *Input[C]) []byte {
-	n := len(e.last)
-	if len(in.Controls) != n {
+// Encode writes the payload of in to dst and returns its length, 0 if in says nothing new. If dst
+// is shorter than the payload it returns inductance.ErrCapacity, and e and dst are as they were:
+// what in changed is still to be written. [InputSize] bytes are always enough. It panics if in has
+// another number of seats than e, which is the caller's to keep.
+func (e *Encoder[C]) Encode(dst []byte, in *Input[C]) (n int, err error) {
+	seats := len(e.last)
+	if len(in.Controls) != seats {
 		panic("lockstep: an input of another number of seats than its encoder's")
 	}
 	changed := 0
-	for i := range n {
+	for i := range seats {
 		if in.Controls[i] != e.last[i] {
 			changed++
 		}
 	}
-	whole := e.full || changed == n
+	var zero C
 	var flags byte
+	size, set := 1, 0 // Bytes of the payload, and of its set.
+	whole := e.full || changed == seats
 	switch {
 	case whole:
 		flags = inputWhole
+		size += seats * int(unsafe.Sizeof(zero))
 	case changed > 0:
 		flags = inputSome
+		set = (seats + 7) / 8
+		size += set + changed*int(unsafe.Sizeof(zero))
 	}
-	if len(in.Commands) > 0 {
+	if cmds := len(in.Commands); cmds > 0 {
 		flags |= inputCommands
+		size += uvarintLen(uint64(cmds)) + cmds*CommandSize
 	}
 	if flags == 0 {
-		return b
+		return 0, nil
 	}
-	b = append(b, flags)
-	if flags&inputSome != 0 {
-		set := len(b)
-		for range (n + 7) / 8 {
-			b = append(b, 0)
-		}
-		for i := range n {
-			if in.Controls[i] != e.last[i] {
-				b[set+i/8] |= 1 << (i % 8)
-			}
-		}
+	if len(dst) < size {
+		return 0, inductance.ErrCapacity
 	}
-	for i := range n {
+	dst[0] = flags
+	n = 1 + set
+	clear(dst[1:n])
+	for i := range seats {
 		if whole || in.Controls[i] != e.last[i] {
-			b = append(b, Bytes(&in.Controls[i])...)
+			if !whole {
+				dst[1+i/8] |= 1 << (i % 8)
+			}
+			n += copy(dst[n:], Bytes(&in.Controls[i]))
 		}
 	}
 	copy(e.last, in.Controls)
 	e.full = false
 	if len(in.Commands) > 0 {
-		b = binary.AppendUvarint(b, uint64(len(in.Commands)))
+		n += binary.PutUvarint(dst[n:], uint64(len(in.Commands)))
 		for i := range in.Commands {
-			b = appendCommand(b, &in.Commands[i])
+			n += writeCommand(dst[n:], &in.Commands[i])
 		}
 	}
-	return b
+	return n, nil
 }
 
-func appendCommand(b []byte, c *inductance.Command) []byte {
+// writeCommand writes c to dst, which must hold CommandSize bytes, and returns that.
+func writeCommand(dst []byte, c *inductance.Command) int {
 	le := binary.LittleEndian
-	b = le.AppendUint16(b, uint16(c.Kind))
-	b = append(b, byte(c.From), c.Options)
-	for _, a := range c.Args {
-		b = le.AppendUint32(b, uint32(a))
+	dst = dst[:CommandSize]
+	le.PutUint16(dst, uint16(c.Kind))
+	dst[2], dst[3] = byte(c.From), c.Options
+	for i, a := range c.Args {
+		le.PutUint32(dst[4+4*i:], uint32(a))
 	}
-	return b
+	return CommandSize
 }
 
 func readCommand(p []byte) inductance.Command {

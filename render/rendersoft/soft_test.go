@@ -1,6 +1,7 @@
 package rendersoft
 
 import (
+	"errors"
 	"image/color"
 	"math"
 	"math/rand/v2"
@@ -602,6 +603,71 @@ func TestSubmit(t *testing.T) {
 				t.Fatalf("%s: pixel (%d, %d) is %v written %d times, want %v written %d times",
 					tt.name, i%w, i/w, gc.pix[i], gc.writes[i], wc.pix[i], wc.writes[i])
 			}
+		}
+	}
+}
+
+// strictPoses is a game's own Poses. It counts what it is asked for and leaves nothing of dst alone.
+type strictPoses struct {
+	t     *testing.T
+	poses []render.Transform
+	asked int
+}
+
+func (p *strictPoses) Poses(dst []render.Transform, items []render.Item) {
+	if len(dst) != len(items) || len(items) == 0 {
+		p.t.Errorf("asked for %d poses of %d items", len(dst), len(items))
+	}
+	for i, it := range items {
+		dst[i] = p.poses[it.Slot()]
+	}
+	p.asked += len(items)
+}
+
+// TestSubmitPoses checks that Submit asks once for the pose of every item and draws each item with its
+// own, however many there are, on one Stage and in lanes.
+func TestSubmitPoses(t *testing.T) {
+	const w, h, lanes = 64, 48, 3
+	cam := render.Camera{Eye: ms3.Vec{Y: -12, Z: 9}, Up: ms3.Vec{Z: 1}, FovY: 1.2, Near: 0.2, Far: 60}
+	vp := cam.ViewProj(float32(w) / h)
+	meshes := []Mesh{*box(0.3, 1, false, false), *box(0.2, 1, false, true)}
+	cfg := Config{Width: w, Height: h, MaxVertices: 64}
+	var st Stage
+	var ss Stages
+	if err := errors.Join(st.Configure(cfg), ss.Configure(StagesConfig{Config: cfg, Workers: 1, Lanes: lanes})); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, 1, poseBatch - 1, poseBatch, poseBatch + 1, 5*poseBatch + 3} {
+		p := strictPoses{t: t}
+		var dl render.DrawList
+		dl.Reset(make([]render.Item, n))
+		var want, got, laned List
+		for _, l := range []*List{&want, &got, &laned} {
+			l.Reset(make([]raster.Triangle, 12*n))
+		}
+		st.Begin(vp)
+		for i := range n {
+			p.poses = append(p.poses, at(ms3.Vec{X: float32(i%7) - 3, Y: float32(i / 7)}))
+			dl.Add(render.NewKey(0, 0, render.MeshID(i%2)), uint32(i))
+			st.Draw(&meshes[i%2], p.poses[i], &want)
+		}
+		st.Submit(&dl, meshes, &p, &got)
+		var parts [lanes]List
+		sinks := make([]Sink, lanes)
+		for i := range parts {
+			parts[i].Reset(make([]raster.Triangle, 12*n))
+			sinks[i] = &parts[i]
+		}
+		ss.Begin(vp)
+		ss.Submit(nil, &dl, meshes, &p, sinks)
+		for i := range parts {
+			parts[i].Paint(&laned)
+		}
+		if p.asked != 2*n {
+			t.Errorf("%d items: asked for %d poses in 2 Submits", n, p.asked)
+		}
+		if n > 0 && want.Len() == 0 || !slices.Equal(got.tris, want.tris) || !slices.Equal(laned.tris, want.tris) {
+			t.Errorf("%d items: Submit gave %d triangles and in lanes %d, not the %d of Draw", n, got.Len(), laned.Len(), want.Len())
 		}
 	}
 }
