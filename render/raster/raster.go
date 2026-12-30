@@ -159,8 +159,13 @@ func (r *Rasterizer) Fill(tris []Triangle) {
 }
 
 // Smooth fills triangle abc blending the vertex colours across it, ignoring their alpha.
-// Otherwise it behaves as [Rasterizer.Flat].
+// Otherwise it behaves as [Rasterizer.Flat]. Corners of one colour are filled as Flat fills
+// them: the same pixels for less work, sent with [Target.Span] in place of [Target.Pixels].
 func (r *Rasterizer) Smooth(a, b, c Vertex) {
+	if a.Color == b.Color && b.Color == c.Color {
+		r.Flat(a, b, c, a.Color)
+		return
+	}
 	var t tri
 	if !r.setup(&t, a, b, c) {
 		return

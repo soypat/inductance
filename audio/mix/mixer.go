@@ -27,7 +27,7 @@ const (
 
 	// The limiter passes levels up to the knee as they are, and bends what is above.
 	knee = 24576
-	room = 32767 - knee
+	bent = 32767 - knee
 
 	// Frames of the scratch buffer: two kept from before, and enough for a block at rate 1.
 	scratchLen = blockLen + 4
@@ -39,7 +39,8 @@ type Config struct {
 	Rate   uint32 // Frames per second of the output.
 	Voices int    // Sounds playing at once, at most 256.
 	Sounds int    // Slots in the table of sounds, at most 65536.
-	Queue  int    // Commands on their way to a Player's mixer: a power of two, at least 16. A Mixer ignores it.
+	Queue  int    // Commands on their way to a Player's mixer: a power of two, at least 16, or 32 with a Room. A Mixer ignores it.
+	Room   bool   // Voices can be heard in a room, see audio.OpRoom: 53 KB at 44.1 kHz, as it holds what is to come back.
 }
 
 // DefaultConfig returns a configuration for that many voices and sounds, with a queue for a few
@@ -54,8 +55,13 @@ func DefaultConfig(rate uint32, voices, sounds int) Config {
 
 // Size returns the bytes that Player.Configure allocates.
 func (cfg Config) Size() int {
-	return cfg.Voices*int(unsafe.Sizeof(voice{})) + cfg.Sounds*int(unsafe.Sizeof(sound{})) +
+	size := cfg.Voices*int(unsafe.Sizeof(voice{})) + cfg.Sounds*int(unsafe.Sizeof(sound{})) +
 		cfg.Queue*int(unsafe.Sizeof(audio.Cmd{}))
+	if cfg.Room {
+		_, _, frames := roomSizes(cfg.Rate)
+		size += frames * int(unsafe.Sizeof(int32(0)))
+	}
+	return size
 }
 
 func (cfg Config) validate() error {
@@ -93,10 +99,10 @@ type voice struct {
 	next uint32 // Next frame to read. One past the end is the silence that follows a sound.
 	tail [2 * maxFrame]byte
 
-	// Per side: gain before the bus, gain now, its change per frame, and where it is going.
-	pan        [2]int32 // gainBits.
-	gain, move [2]int32 // gainBits+rampBits.
-	goal       [2]int32 // gainBits.
+	// Per side, and for the room: gain before the bus, gain now, its change per frame, and where it is going.
+	pan        [3]int32 // gainBits.
+	gain, move [3]int32 // gainBits+rampBits.
+	goal       [3]int32 // gainBits.
 	ramp       uint32   // Frames until gain is goal.
 }
 
@@ -117,6 +123,9 @@ type Mixer struct {
 	top  int32 // Highest cutoff, as a pitch.
 	tans [maxPitch + 1]int32
 	wet  [2 * blockLen]int32 // The voices of one dull bus.
+
+	room room
+	send [blockLen]int32 // What the voices give to it.
 }
 
 // Configure allocates the voices and the table of sounds, or reuses them if their sizes stay, and
@@ -138,6 +147,7 @@ func (m *Mixer) Configure(cfg Config) error {
 	}
 	m.low, m.dull = [audio.MaxBuses]lowPass{}, 0
 	m.top = lowTable(&m.tans, cfg.Rate)
+	m.room.configure(cfg.Rate, cfg.Room)
 	m.Reset()
 	return nil
 }
@@ -149,6 +159,9 @@ func (m *Mixer) Reset() {
 	m.stats = audio.Stats{}
 	for i := range m.low {
 		m.low[i].s, m.low[i].e = [2][2]int64{}, [2][2]int64{}
+	}
+	if m.room.rings {
+		m.room.reset()
 	}
 }
 
@@ -243,6 +256,8 @@ func (m *Mixer) Apply(cmds []audio.Cmd) {
 				m.low[c.Bus].set(c.Cutoff, fade, m.top, &m.tans)
 				m.mark(c.Bus)
 			}
+		case audio.OpRoom:
+			m.room.set(c, fade, m.cfg.Rate)
 		}
 	}
 }
@@ -357,21 +372,22 @@ func (m *Mixer) set(v *voice, p audio.Params, fade uint32) {
 	} else {
 		right = fix.Angle((p.Pan + 1) * float32(fix.Deg90)).Sin()
 	}
-	v.pan = [2]int32{int32(g * int64(left) >> fix.FracBits), int32(g * int64(right) >> fix.FracBits)}
+	v.pan = [3]int32{int32(g * int64(left) >> fix.FracBits), int32(g * int64(right) >> fix.FracBits), int32(p.Room * (1 << gainBits))}
 	v.head(m.goal(v), fade)
 }
 
-// goal returns the gains v should have on its bus.
-func (m *Mixer) goal(v *voice) (g [2]int32) {
-	for i := range g {
-		g[i] = int32(min(int64(v.pan[i])*int64(m.bus[v.bus])>>gainBits, maxGain))
+// goal returns the gains v should have on its bus. What it gives to the room is not on it.
+func (m *Mixer) goal(v *voice) [3]int32 {
+	g := v.pan
+	for i := range g[:2] {
+		g[i] = int32(min(int64(g[i])*int64(m.bus[v.bus])>>gainBits, maxGain))
 	}
 	return g
 }
 
 // head starts moving the gains of v toward goal, to arrive in fade frames. If they are already
 // on their way there, it changes nothing.
-func (v *voice) head(goal [2]int32, fade uint32) {
+func (v *voice) head(goal [3]int32, fade uint32) {
 	if goal == v.goal {
 		return
 	}
@@ -383,19 +399,19 @@ func (v *voice) head(goal [2]int32, fade uint32) {
 
 // arrive ends the ramp of v.
 func (v *voice) arrive() {
-	v.ramp, v.move = 0, [2]int32{}
-	v.gain = [2]int32{v.goal[0] << rampBits, v.goal[1] << rampBits}
+	v.ramp, v.move = 0, [3]int32{}
+	v.gain = [3]int32{v.goal[0] << rampBits, v.goal[1] << rampBits, v.goal[2] << rampBits}
 }
 
 // stop fades v out. Its key is free at once.
 func (v *voice) stop(fade uint32) {
 	v.key, v.stopping = 0, true
-	if v.gain == [2]int32{} {
+	if v.gain == [3]int32{} {
 		v.active = false
 		return
 	}
-	v.goal = [2]int32{1, 1} // Not where it is going, so that head acts.
-	v.head([2]int32{}, fade)
+	v.goal = [3]int32{1, 1, 1} // Not where it is going, so that head acts.
+	v.head([3]int32{}, fade)
 }
 
 // Mix fills dst with the next frames.
@@ -404,6 +420,12 @@ func (m *Mixer) Mix(dst []audio.Frame) {
 		n := min(len(dst), blockLen)
 		acc := m.acc[:2*n]
 		clear(acc)
+		if m.room.on || m.room.rings {
+			clear(m.send[:n])
+		}
+		if m.room.rings && m.dull>>m.room.bus&1 == 0 {
+			m.room.run(acc, m.bus[m.room.bus], blockLen)
+		}
 		if m.dull == 0 {
 			for i := range m.voices {
 				if v := &m.voices[i]; v.active {
@@ -412,6 +434,9 @@ func (m *Mixer) Mix(dst []audio.Frame) {
 			}
 		} else {
 			m.dulled(acc)
+		}
+		if m.room.on || m.room.rings {
+			m.room.fill(m.send[:n])
 		}
 		for i := range dst[:n] {
 			l, r := acc[2*i]>>accBits, acc[2*i+1]>>accBits
@@ -444,6 +469,9 @@ func (m *Mixer) dulled(acc []int32) {
 				m.voice(v, wet)
 			}
 		}
+		if m.room.rings && m.room.bus == audio.Bus(b) {
+			m.room.run(wet, m.bus[b], blockLen)
+		}
 		m.low[b].run(wet, acc, &m.tans)
 		m.mark(audio.Bus(b))
 	}
@@ -453,9 +481,9 @@ func (m *Mixer) dulled(acc []int32) {
 func limit(x int32) int32 {
 	switch {
 	case x > knee:
-		return knee + room - room*room/(x-knee+room)
+		return knee + bent - bent*bent/(x-knee+bent)
 	case x < -knee:
-		return -knee - room + room*room/(-x-knee+room)
+		return -knee - bent + bent*bent/(-x-knee+bent)
 	}
 	return x
 }
@@ -463,7 +491,7 @@ func limit(x int32) int32 {
 // voice adds v to acc, which holds both sides of each frame in turn.
 func (m *Mixer) voice(v *voice, acc []int32) {
 	s := &m.sounds[v.sound]
-	size := uint32(s.fmt.FrameSize())
+	size, frames := uint32(s.fmt.FrameSize()), len(acc)/2
 	// Every turn mixes a frame, or reads one because pos is 1 or more, or returns. pos is at most
 	// a step past the tail, so the frames read are at most those of the block's steps and 2.
 	for len(acc) > 0 {
@@ -534,11 +562,18 @@ func (m *Mixer) voice(v *voice, acc []int32) {
 			}
 		}
 		if n > 0 {
-			if v.gain != [2]int32{} || v.ramp > 0 {
-				if size == 2 {
+			if v.gain != [3]int32{} || v.ramp > 0 {
+				var send []int32
+				if m.room.on && v.gain[2]|v.move[2] != 0 {
+					send = m.send[frames-len(acc)/2:][:n]
+				}
+				switch {
+				case size != 2:
+					mixStereo(acc[:2*n], send, w, v.pos, v.step, v.gain, v.move)
+				case send != nil:
+					mixRoom(acc[:2*n], send, w, v.pos, v.step, v.gain, v.move)
+				default:
 					mixMono(acc[:2*n], w, v.pos, v.step, v.gain, v.move)
-				} else {
-					mixStereo(acc[:2*n], w, v.pos, v.step, v.gain, v.move)
 				}
 			}
 			acc = acc[2*n:]
@@ -550,8 +585,9 @@ func (m *Mixer) voice(v *voice, acc []int32) {
 						return
 					}
 				} else {
-					v.gain[0] += v.move[0] * int32(n)
-					v.gain[1] += v.move[1] * int32(n)
+					for i := range v.gain {
+						v.gain[i] += v.move[i] * int32(n)
+					}
 				}
 			}
 		}
@@ -563,7 +599,7 @@ func (m *Mixer) voice(v *voice, acc []int32) {
 }
 
 // mixMono adds a mono sound to acc. pos is where in w the first frame lies.
-func mixMono(acc []int32, w []byte, pos, step uint32, gain, move [2]int32) {
+func mixMono(acc []int32, w []byte, pos, step uint32, gain, move [3]int32) {
 	gl, gr := gain[0], gain[1]
 	for i := 0; i+1 < len(acc); i += 2 {
 		pair := binary.LittleEndian.Uint32(w[pos>>fix.FracBits*2:])
@@ -577,19 +613,44 @@ func mixMono(acc []int32, w []byte, pos, step uint32, gain, move [2]int32) {
 	}
 }
 
-// mixStereo adds a stereo sound to acc. pos is where in w the first frame lies.
-func mixStereo(acc []int32, w []byte, pos, step uint32, gain, move [2]int32) {
-	gl, gr := gain[0], gain[1]
+// mixRoom is mixMono for a sound that the room answers: it adds it to send too.
+func mixRoom(acc, send []int32, w []byte, pos, step uint32, gain, move [3]int32) {
+	gl, gr, gs := gain[0], gain[1], gain[2]
+	for i := range send {
+		if 2*i+1 >= len(acc) {
+			return // Never: it saves two checks of bounds.
+		}
+		pair := binary.LittleEndian.Uint32(w[pos>>fix.FracBits*2:])
+		a, b := int32(int16(pair)), int32(pair)>>16
+		x := a + (b-a)*int32(pos&(1<<fix.FracBits-1)>>1)>>15
+		acc[2*i] += x * (gl >> rampBits) >> (gainBits - accBits)
+		acc[2*i+1] += x * (gr >> rampBits) >> (gainBits - accBits)
+		send[i] += x * (gs >> rampBits) >> (gainBits - accBits)
+		gl += move[0]
+		gr += move[1]
+		gs += move[2]
+		pos += step
+	}
+}
+
+// mixStereo adds a stereo sound to acc, and half of each side to send if there is one. pos is where in w the first frame lies.
+func mixStereo(acc, send []int32, w []byte, pos, step uint32, gain, move [3]int32) {
+	gl, gr, gs := gain[0], gain[1], gain[2]
 	for i := 0; i+1 < len(acc); i += 2 {
 		at := w[pos>>fix.FracBits*4:]
 		p, q := binary.LittleEndian.Uint32(at), binary.LittleEndian.Uint32(at[4:])
 		f := int32(pos & (1<<fix.FracBits - 1) >> 1)
 		a, b := int32(int16(p)), int32(int16(q))
 		c, d := int32(p)>>16, int32(q)>>16
-		acc[i] += (a + (b-a)*f>>15) * (gl >> rampBits) >> (gainBits - accBits)
-		acc[i+1] += (c + (d-c)*f>>15) * (gr >> rampBits) >> (gainBits - accBits)
+		a, c = a+(b-a)*f>>15, c+(d-c)*f>>15
+		acc[i] += a * (gl >> rampBits) >> (gainBits - accBits)
+		acc[i+1] += c * (gr >> rampBits) >> (gainBits - accBits)
+		if i/2 < len(send) {
+			send[i/2] += (a + c) >> 1 * (gs >> rampBits) >> (gainBits - accBits)
+		}
 		gl += move[0]
 		gr += move[1]
+		gs += move[2]
 		pos += step
 	}
 }

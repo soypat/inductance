@@ -229,8 +229,8 @@ game view ── audio.List ──Submit──▶ audio.Player
 audio.Source (samples) ──Load──▶ audio.Player
 ```
 
-- **Commands are data, in batches.** `audio.Cmd` is 28 bytes without pointers: play, loop, set, stop,
-  bus gain, bus low-pass. A frame costs a player two interface calls, however many sounds it has.
+- **Commands are data, in batches.** `audio.Cmd` is 36 bytes without pointers: play, loop, set, stop,
+  bus gain, bus low-pass, room. A frame costs a player two interface calls, however many sounds it has.
 - **The game names voices.** A command reaches a playing sound by a `Key` the game chose, so nothing
   has to come back from the audio thread. Loops are immediate mode: say every frame what should be
   heard, and a loop that lost its voice comes back by itself.
@@ -1615,10 +1615,17 @@ revisit it. Changing one follows section 1 like any other change and updates its
   32-bit depth on a microcontroller, at the price of precision packed near `Near`, hence the advice
   to keep Far/Near small. *Revisit when* a scene's Far/Near ratio shows z-fighting; the WebGPU
   backend chooses its own depth format, where reversed Z with a float buffer is the usual cure.
-- **Software backend limits.** Opaque meshes with flat or vertex colour, no materials:
-  `Stage.Submit` ignores the key's material and draws passes in list order. Mesh indices are
-  `uint16`, so a mesh has at most 65536 vertices. *Revisit when* the software backend needs
-  textures or transparency.
+- **Software backend limits.** Opaque meshes with flat or vertex colour. `Stage.Submit` draws passes
+  in list order. Mesh indices are `uint16`, so a mesh has at most 65536 vertices. *Revisit when* the
+  software backend needs textures or transparency.
+- **The material of the software backend is a `rendersoft.Tint`.** A table of 768 B that says what a
+  light leaves of each value of a channel. `Stage.SetTints` hands the stage a caller-owned slice of
+  them, and an item of material n is drawn under the n-th; 0 is the mesh as it is. It is applied to
+  a triangle once it is known to be in view, three look-ups for each colour. Without `SetTints` the
+  key's material is ignored as before, at the price of a comparison for each item. Zombies has day,
+  dusk, night and rooms with and without lamps on all that moves with it, where it kept a darker copy
+  of each mesh: 2 MB less in a game. *Rejected:* a factor per item (the item is a key and a slot, and
+  its sort would tell items of one mesh apart), and multiplying in the pixel loop (every pixel pays).
 - **Vertex stage numbers.** The stage's scratch is 34 B per vertex of the largest mesh: 16 B clip
   position, 16 B projected vertex, 2 B outcode (17 KiB for 512 vertices). geometry's `ms3.Vec` is 16
   bytes, padded for GPU layouts, so mesh positions cost 16 B per vertex and `render.Transform`
@@ -2248,6 +2255,19 @@ revisit it. Changing one follows section 1 like any other change and updates its
     It reads the blocks, looks at pixels only where a block does not say, and takes no memory. In
     zombies' worst play at 600 lines in Go wasm, where most of 327 marks are behind something, they went
     from 2.8 to 0.9 ms and strings of smoke from 1.4 to 0.5, with the same pixels.
+  - `Painter.Behind` paints a `raster.Gradient`, such as a sky, last: on the pixels nothing was painted
+    on, which the blocks tell without a look at most of the others. Its colours are given at the corners
+    of cells of 16 by 8 pixels and change every four pixels across and two down, dithered in 4 by 4 of
+    those as dark skies would show bands. About 9 instructions a pixel, and a comparison for a block that
+    is full. A dome of triangles for zombies' sky took a quarter more of a frame than none, as it was painted
+    under everything or tested against it; this takes 1%.
+  - A smooth triangle whose three corners have one colour is painted as a flat one, with the same
+    pixels. Under zombies' open sky, where 73% of the smooth triangles are so, that takes 5% off the
+    usual frame and 10% off the worst in Go wasm. `Rasterizer.Smooth` does the same: in its benchmarks,
+    with every smooth triangle of one colour, it runs 36% fewer instructions for large triangles and 19%
+    fewer for a busy view on 386, whose 64-bit arithmetic is closest to a microcontroller's, and 19% and
+    10% fewer in Go wasm. Where corners differ, the two comparisons it costs do not show in the counts,
+    and its code grows by 444 B on 32-bit ARM.
 
   | Paint of recorded frames, `Rasterizer` → `Painter`, ms | 432 lines | 600 lines | 720 lines |
   |---|---|---|---|
@@ -2259,8 +2279,12 @@ revisit it. Changing one follows section 1 like any other change and updates its
   Measured and not kept: pointers without bounds checks in the pixel loops (no change), four at a time
   for runs from 8 pixels on (slower), blocks looked at also for triangles up to 32 by 16 pixels (slower),
   and the exact farthest depth of a block, worked out again when something was painted there (a quarter
-  of the time for paint; now the first far pixel ends the search). *Revisit when* Go's wasm gets SIMD, or
-  `Bins` is to paint tiles with it, for which it needs a stride.
+  of the time for paint; now the first far pixel ends the search). *Revisit when* Go's wasm gets SIMD,
+  `Bins` is to paint tiles with it, for which it needs a stride, or a microcontroller game's frame shows
+  many hidden triangles. The `Rasterizer` would then get coarse depth of its own: the farthest depth of
+  each 16 pixels of a row, 2 B each in the caller's buffer (41 KB at 768×432), so that spans behind
+  everything drawn are skipped. It was tried in Go wasm before the `Painter`: zombies' village went from
+  8.9 to 7.8 ms a frame at 432 lines, and a busy view where little is hidden ran 6–8% slower.
 - **The vertex stage has a short way for vertices in view.** Most are, and of them nothing can leave its
   range, so they are projected at once, with no clamps. Go's wasm calls its runtime for every `min` and
   `max` of floats, so the others use comparisons. The triangles are the same, bit for bit. In wasm the
@@ -2319,6 +2343,30 @@ revisit it. Changing one follows section 1 like any other change and updates its
 
   *Revisit when* a game wants sounds dulled one by one, as a wall between the listener and each
   source does: a cutoff per voice costs per voice, not per bus.
+- **There is one room, and each voice says how much of it it wakes.** `List.SetRoom(bus, decay, onset, cutoff, fade)` says what the listener
+  stands in: how long it rings, twice as fast at the cutoff, and how late its first answer is. `Params.Room` is how loud it answers a
+  voice: 1 brings back as much energy as the sound has, whatever the decay, so a game reckons with energies and never tunes the room
+  by ear. It does not hang on the voice's own gain, bus or side, as what comes back of a far sound is as loud as that of a near one.
+  Recoil has the same shape through OpenAL's EFX, one reverb for all sources with a send of each, by the two dozen parameters of an EAX preset
+  (`Recoil: rts/System/Sound/OpenAL/EFX.h`). What a room is and how loud it answers is the game's to know.
+  - *The Go mixer* (`audio/mix/room.go`) is a feedback delay network after Jot and Chaigne (1991), as J. O. Smith's
+    [Physical Audio Signal Processing](https://ccrma.stanford.edu/~jos/pasp/) has it: four allpass filters, then eight delay lines of 10 to
+    38 ms that feed each other through a Hadamard matrix, each with a gain and a one-pole filter for the decay. All of it is integers, and
+    the gain that makes the energy 1 follows from the gains of the lines. Measured at 0.2 to 3 s: energy within 0.1 dB, decay within 2% from
+    0.4 s on, sides within 1.2 dB, as dense as noise after 60 ms. A Householder matrix, one addition cheaper, was tried first and rang like a pipe:
+    with eight lines it hands on most of each line to itself.
+  - *soundweb* cannot build that of `DelayNode`s. Chrome gives what goes in a circle a block of 128 frames too late or not, in no order that it
+    promises, and the circle then grows louder without end; an `AudioWorklet` needs https, which a game on a local network has not. So
+    `mix.Echo` makes what the same network answers to an impulse, a millisecond of work per `Poll`, and a `ConvolverNode` does the rest. It keeps the last
+    six rooms, and while one is made the nearest of those is heard. Both players are within 0.01 dB of each other.
+  - *Memory.* Only with `mix.Config.Room`: 53 KB at 44.1 kHz, of which the lines and filters are 37 KB, as sound has to wait there 207 ms in all, and
+    the ring that the onset is taken from 16 KB. The Mixer is 3.4 KB larger with or without, for a block of what goes in and of what comes
+    out, and a command 8 bytes. Browsers hold 0.9 MB for each second and room.
+  - *Cost.* The room takes 445 instructions a frame and a voice that it answers 8 more, natively: 16 voices all answered take 1440 against 873.
+    Configured and silent it is 24. In Chrome the convolver takes 0.5% of a core at 0.3 s, 0.9% at 0.8 and 2% at 1.8, off the page's thread; to
+    make a room takes 4 polls for half a second of it and 8 for 1.35, at 0.7 ms each, the first time that it is entered.
+
+  *Revisit when* a game wants to hear two rooms at once, as through a door, or a microcontroller wants a room: at a quarter of the rate it is 13 KB.
 - **oto is an output, not the interface.** One oto player reads the mixer. oto's own interface
   has one `io.Reader` per sound, and its mixer uses maps, goroutines and condition variables. On
   Linux with PulseAudio the adapter allocates about 2 small objects per read, 188 a second (3 KB),

@@ -59,6 +59,12 @@ const (
 	// equal steps of pitch. A Cutoff of 0, or MaxCutoff and above, lets all through again. Other
 	// buses stay clear.
 	OpLowPass // low pass
+	// OpRoom sets the room around the listener, which answers each voice as its Params.Room says. What comes back fades by 60 dB over
+	// DecayMs, twice as fast at Cutoff, and faster above, as high notes go first; a Cutoff of 0 is for none. The first of it is
+	// heard 10 ms after OnsetMs, and it takes 50 ms more to be as dense as noise: so a room of less than 0.3 s lasts longer than asked. It is on Bus, with the gain and the cutoff of that, whatever bus the voices are on. The room changes over
+	// FadeMs, and what still sounds goes on in the new one. A DecayMs of 0 is no room: nothing more goes into it. A player that has none
+	// ignores this.
+	OpRoom // room
 )
 
 // Limits of [Params]. Players clamp what lies outside.
@@ -75,6 +81,13 @@ const (
 	MaxCutoff = 20000
 )
 
+// Limits of Cmd.DecayMs, but for 0, and of Cmd.OnsetMs. Players clamp what lies outside.
+const (
+	MinDecayMs = 50
+	MaxDecayMs = 5000
+	MaxOnsetMs = 60
+)
+
 // SmoothMs is the FadeMs that [List.Loop] and [List.Set] use. It spans a few video frames, so a
 // value sent once a frame is heard as a smooth change.
 const SmoothMs = 40
@@ -87,21 +100,25 @@ type Params struct {
 	// plays on each side at 0.71 of its level. For a stereo sound it is a balance.
 	Pan  float32
 	Rate float32 // Speed and pitch: 1 is as recorded. The zero value is not useful: set it.
+	// Room is how loud the room answers, see [OpRoom]: at 1 all that comes back has the energy of the sound as recorded. It is apart from
+	// Gain, as what comes back is as loud far from a sound as near it.
+	Room float32
 }
 
 // Clamp returns p within the limits, or false if a field is not a number.
 func (p Params) Clamp() (Params, bool) {
-	if p.Gain != p.Gain || p.Pan != p.Pan || p.Rate != p.Rate {
+	if p.Gain != p.Gain || p.Pan != p.Pan || p.Rate != p.Rate || p.Room != p.Room {
 		return Params{}, false
 	}
 	return Params{
 		Gain: min(max(p.Gain, 0), MaxGain),
 		Pan:  min(max(p.Pan, -1), 1),
 		Rate: min(max(p.Rate, MinRate), MaxRate),
+		Room: min(max(p.Room, 0), MaxGain),
 	}, true
 }
 
-// Cmd is one command, 28 bytes without pointers. Which fields matter depends on Op.
+// Cmd is one command, 36 bytes without pointers. Which fields matter depends on Op.
 type Cmd struct {
 	Op       Op
 	Bus      Bus
@@ -111,7 +128,9 @@ type Cmd struct {
 	FadeMs   uint16 // Time to reach Params, or silence. 0 is as fast as it goes without a click.
 	Key      Key
 	Params
-	Cutoff float32 // Of OpLowPass, in hertz.
+	Cutoff  float32 // Of OpLowPass and OpRoom, in hertz.
+	DecayMs uint16  // Of OpRoom, from MinDecayMs to MaxDecayMs, or 0,
+	OnsetMs uint16  // and up to MaxOnsetMs.
 }
 
 // State is what a player's output is doing.
@@ -159,11 +178,11 @@ type Player interface {
 	Poll() (State, error)
 	// Submit copies cmds in order and returns how many it took, which may be fewer than all.
 	// While the output is not running it takes all of them, remembers the gains and cutoffs of
-	// the buses and discards the rest, so that nothing piles up to be heard later. See
+	// the buses and the room, and discards the rest, so that nothing piles up to be heard later. See
 	// [List.Flush].
 	Submit(cmds []Cmd) int
-	// Stop silences and closes the output. Loaded sounds and the gains and cutoffs of the buses
-	// stay.
+	// Stop silences and closes the output. Loaded sounds, the gains and cutoffs of the buses
+	// and the room stay.
 	Stop() error
 	// Stats returns the counters, for an overlay.
 	Stats() Stats

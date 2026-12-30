@@ -455,7 +455,14 @@ func TestInterpolation(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 8))
 	for i := range 600 {
 		tr := scene(rng.Uint64(), w, h)[0]
-		tr.smooth = i%2 == 0
+		tr.smooth = i%4 != 0
+		one := i%4 == 2 // One colour at all corners: exactly that colour everywhere.
+		switch i % 4 {
+		case 2:
+			tr.b.Color, tr.c.Color = tr.a.Color, tr.a.Color
+		case 3: // Two corners of one colour: still blended.
+			tr.b.Color = tr.a.Color
+		}
 		area := float64(cross(tr.a, tr.b, tr.c))
 		if math.Abs(area) < SubPixel*SubPixel {
 			continue // Slivers may clamp their gradients.
@@ -470,6 +477,9 @@ func TestInterpolation(t *testing.T) {
 				col, n := dst.at(x, y)
 				if n == 0 {
 					continue
+				}
+				if want := (color.NRGBA{tr.a.Color.R, tr.a.Color.G, tr.a.Color.B, 255}); one && col != want {
+					t.Fatalf("triangle %+v: pixel (%d, %d) is %v, want %v", tr, x, y, col, want)
 				}
 				// Barycentric weights of the pixel centre.
 				p := vtx(px(x)+SubPixel/2, px(y)+SubPixel/2)

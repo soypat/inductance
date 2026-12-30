@@ -81,6 +81,8 @@ type Stage struct {
 	sx, sy   float32 // Subpixels per unit of normalized device coordinates, across and down.
 	guard    float32 // Guard band: vertices with |x| or |y| beyond guard·w are clipped.
 	lift     float32 // Mesh.Lift of the mesh being drawn.
+	tint     *Tint   // What its instance is drawn under, or nil.
+	tints    []Tint  // The caller's, see SetTints.
 
 	clip []clipVert      // Clip-space position of each mesh vertex.
 	proj []raster.Vertex // Screen position of each mesh vertex that needs no clipping.
@@ -179,6 +181,7 @@ func (s *Stage) Stats() Stats { return s.stats }
 // Draw hands the visible front-facing triangles of m, placed by t, to dst, in index order. A
 // mesh with more vertices than Config.MaxVertices panics.
 func (s *Stage) Draw(m *Mesh, t render.Transform, dst Sink) {
+	s.tint = nil
 	s.draw(m, t, dst)
 	s.flush(dst)
 }
@@ -253,6 +256,9 @@ func (s *Stage) draw(m *Mesh, t render.Transform, dst Sink) {
 		} else {
 			tri.Color = m.Face[i/3]
 		}
+		if s.tint != nil {
+			s.tint.apply(tri)
+		}
 	}
 }
 
@@ -289,8 +295,8 @@ func (s *Stage) place(pos []ms3.Vec, mvp ms3.Mat4) {
 
 // Submit hands dst the triangles of every item of l, in list order: item i draws mesh
 // meshes[Key.Mesh()] where poses places it. Sort l first, so that passes are drawn in order and
-// the items of a mesh one after the other. The software backend has no materials, since meshes
-// carry their colours: it ignores Key.Material. A mesh or slot out of range panics.
+// the items of a mesh one after the other. Meshes carry their colours: Key.Material only says under
+// which tint, and nothing before SetTints. A mesh or slot out of range panics.
 func (s *Stage) Submit(l *render.DrawList, meshes []Mesh, poses render.Poses, dst Sink) {
 	s.submit(l, 0, l.Len(), meshes, poses, dst)
 }
@@ -301,7 +307,9 @@ func (s *Stage) submit(l *render.DrawList, lo, hi int, meshes []Mesh, poses rend
 		n := min(len(items), len(s.poses))
 		poses.Poses(s.poses[:n], items[:n])
 		for i, it := range items[:n] {
-			s.draw(&meshes[it.Key().Mesh()], s.poses[i], dst)
+			k := it.Key()
+			s.tint = s.tintOf(k.Material())
+			s.draw(&meshes[k.Mesh()], s.poses[i], dst)
 		}
 		items = items[n:]
 	}
@@ -350,7 +358,11 @@ func (s *Stage) clipTriangle(m *Mesh, idx [3]uint16, planes uint16, face color.N
 		}
 	}
 	for i := 1; i+1 < len(in); i++ {
-		*s.next(dst) = raster.Triangle{V: [3]raster.Vertex{pv[0], pv[i], pv[i+1]}, Color: face, Smooth: smooth}
+		tri := s.next(dst)
+		*tri = raster.Triangle{V: [3]raster.Vertex{pv[0], pv[i], pv[i+1]}, Color: face, Smooth: smooth}
+		if s.tint != nil {
+			s.tint.apply(tri)
+		}
 	}
 }
 

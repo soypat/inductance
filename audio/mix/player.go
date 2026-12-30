@@ -41,6 +41,7 @@ type Player struct {
 	state audio.State
 	bus   [audio.MaxBuses]float32 // Gains as last submitted.
 	low   [audio.MaxBuses]float32 // Cutoffs as last submitted.
+	room  audio.Cmd               // The last OpRoom.
 	queue queue
 
 	// The output's, unless stopped.
@@ -60,8 +61,12 @@ func (p *Player) Configure(out Output, cfg Config) error {
 	if p.state != audio.StateStopped {
 		return inductance.ErrBusy
 	}
-	// The gain and cutoff of every bus must fit, which Poll sends first.
-	if cfg.Queue < 2*audio.MaxBuses || cfg.Queue&(cfg.Queue-1) != 0 || cfg.Queue > 1<<20 {
+	// The gain and cutoff of every bus must fit, and the room if there is one, which Poll sends first.
+	least := 2 * audio.MaxBuses
+	if cfg.Room {
+		least++
+	}
+	if cfg.Queue < least || cfg.Queue&(cfg.Queue-1) != 0 || cfg.Queue > 1<<20 {
 		return inductance.ErrConfig
 	}
 	if err := p.mixer.Configure(cfg); err != nil {
@@ -74,7 +79,7 @@ func (p *Player) Configure(out Output, cfg Config) error {
 	for i := range p.bus {
 		p.bus[i] = 1
 	}
-	p.low = [audio.MaxBuses]float32{}
+	p.low, p.room = [audio.MaxBuses]float32{}, audio.Cmd{Op: audio.OpRoom}
 	return nil
 }
 
@@ -129,12 +134,16 @@ func (p *Player) Poll() (audio.State, error) {
 		state, err = p.out.Poll()
 	}
 	if state == audio.StateRunning && p.state != state {
-		var cmds [2 * audio.MaxBuses]audio.Cmd
+		var all [2*audio.MaxBuses + 1]audio.Cmd
+		cmds := all[:2*audio.MaxBuses]
 		for i, g := range p.bus {
 			cmds[i] = audio.Cmd{Op: audio.OpBus, Bus: audio.Bus(i), Params: audio.Params{Gain: g}}
 			cmds[audio.MaxBuses+i] = audio.Cmd{Op: audio.OpLowPass, Bus: audio.Bus(i), Cutoff: p.low[i]}
 		}
-		if p.queue.write(cmds[:]) < len(cmds) {
+		if p.mixer.cfg.Room {
+			cmds = append(cmds, p.room)
+		}
+		if p.queue.write(cmds) < len(cmds) {
 			return p.state, nil // The output has not read what it was sent before. Try again.
 		}
 	}
@@ -155,6 +164,8 @@ func (p *Player) Submit(cmds []audio.Cmd) int {
 			p.bus[c.Bus] = c.Gain
 		case c.Op == audio.OpLowPass && c.Cutoff >= 0:
 			p.low[c.Bus] = c.Cutoff
+		case c.Op == audio.OpRoom:
+			p.room = *c
 		}
 	}
 	return n

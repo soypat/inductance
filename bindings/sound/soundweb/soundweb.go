@@ -33,7 +33,7 @@ var gestures = [...]string{"pointerup", "touchend", "keydown"}
 
 // Config sizes a [Player].
 type Config struct {
-	Voices int // Sounds playing at once, at most 256. The browser holds three nodes for each.
+	Voices int // Sounds playing at once, at most 256. The browser holds three nodes for each, and a fourth once a room has answered it.
 	Sounds int // Slots in the table of sounds, at most 65536.
 }
 
@@ -66,6 +66,8 @@ type Player struct {
 	dull    uint8                    // Bit b: bus b goes through its filter.
 	opens   [audio.MaxBuses]float64  // Time at which a filter on its way to none is there, or 0.
 
+	room room
+
 	// To copy samples: chunk views the memory of raw.
 	pcm    []byte
 	floats []byte
@@ -93,6 +95,8 @@ type voice struct {
 
 	src       js.Value // AudioBufferSourceNode of the sound being played.
 	gain, pan js.Value // Kept from one sound to the next.
+	room      js.Value // GainNode for what the room gets, made for the first sound that it answers,
+	answered  bool     // if it does this one.
 }
 
 // Configure sets the numbers of voices and sounds and empties the table of sounds. It returns
@@ -111,7 +115,7 @@ func (p *Player) Configure(cfg Config) error {
 	for i := range p.gains {
 		p.gains[i] = 1
 	}
-	p.lows = [audio.MaxBuses]float32{}
+	p.lows, p.room.want = [audio.MaxBuses]float32{}, audio.Cmd{}
 	if p.pcm == nil {
 		p.pcm = make([]byte, chunkLen*4)
 		p.floats = make([]byte, chunkLen*4)
@@ -235,6 +239,7 @@ func (p *Player) Start() error {
 		glide(p.buses[i].Get("gain"), g, now, 0)
 		p.lowPass(audio.Bus(i), p.lows[i], now, 0)
 	}
+	p.setRoom(now, 0)
 	p.reap(now)
 	p.stats = audio.Stats{}
 	p.state = audio.StateStarting
@@ -271,7 +276,9 @@ func (p *Player) Poll() (audio.State, error) {
 			}
 		}
 	}
-	p.reap(p.now())
+	now := p.now()
+	p.reap(now)
+	p.makeRoom(now)
 	return p.state, nil
 }
 
@@ -307,6 +314,14 @@ func (p *Player) Submit(cmds []audio.Cmd) int {
 			}
 			continue
 		}
+		if c.Op == audio.OpRoom {
+			if c.Bus < audio.MaxBuses && c.Cutoff >= 0 {
+				if p.room.want = *c; live {
+					p.setRoom(now, max(fade, shortestFade))
+				}
+			}
+			continue
+		}
 		if !running {
 			continue
 		}
@@ -317,6 +332,7 @@ func (p *Player) Submit(cmds []audio.Cmd) int {
 			q, ok := c.Params.Clamp()
 			if v := p.find(c.Key); v != nil && ok {
 				v.set(q, now, max(fade, shortestFade))
+				p.answer(v, q.Room, now, max(fade, shortestFade))
 			}
 		case audio.OpStop:
 			if v := p.find(c.Key); v != nil {
@@ -438,6 +454,7 @@ func (p *Player) play(c *audio.Cmd, now, fade float64) {
 			}
 			v.priority = c.Priority
 			v.set(q, now, max(fade, shortestFade))
+			p.answer(v, q.Room, now, max(fade, shortestFade))
 			return
 		}
 		v.stop(now, 0)
@@ -479,6 +496,8 @@ func (p *Player) play(c *audio.Cmd, now, fade float64) {
 	v.src.Set("loop", loop)
 	v.src.Get("playbackRate").Set("value", q.Rate)
 	v.src.Call("connect", v.gain)
+	v.answered = false
+	p.answer(v, q.Room, now, 0)
 	v.src.Call("start")
 	v.end = math.Inf(1)
 	if !loop {
@@ -526,6 +545,27 @@ func (v *voice) connect(node js.Value, bus audio.Bus) {
 	v.bus = bus
 }
 
+// answer has the room get so much of v.
+func (p *Player) answer(v *voice, gain float32, now, fade float64) {
+	if !v.answered {
+		if gain == 0 || p.room.in.IsUndefined() {
+			return
+		}
+		if v.room.IsUndefined() {
+			v.room = p.ctx.Call("createGain")
+			v.room.Call("connect", p.room.in)
+		}
+		v.room.Get("gain").Call("cancelScheduledValues", 0)
+		glide(v.room.Get("gain"), 0, now, 0)
+		v.src.Call("connect", v.room)
+		v.answered = true
+	} else if !differs(gain, v.params.Room, 0.004) {
+		return
+	}
+	v.params.Room = gain
+	glide(v.room.Get("gain"), gain, now, fade)
+}
+
 // set moves v to q. Each call crosses into the browser, so only changes that can be heard do.
 func (v *voice) set(q audio.Params, now, fade float64) {
 	if differs(q.Gain, v.params.Gain, 0.004) || q.Gain == 0 && v.params.Gain != 0 {
@@ -552,6 +592,9 @@ func (v *voice) stop(now, fade float64) {
 	fade = max(fade, shortestFade)
 	v.key, v.stopping = 0, true
 	glide(v.gain.Get("gain"), 0, now, fade)
+	if v.answered {
+		glide(v.room.Get("gain"), 0, now, fade)
+	}
 	v.end = min(v.end, now+2*fade) // By then a glide is at 0.2%.
 	v.src.Call("stop", v.end)
 }

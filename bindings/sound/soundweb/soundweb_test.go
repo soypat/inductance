@@ -21,16 +21,18 @@ class Param {
 	cancelScheduledValues() {}
 }
 class Node {
-	constructor() { for (const p of ["gain", "pan", "playbackRate", "threshold", "ratio", "attack", "release", "frequency", "Q"]) this[p] = new Param(); }
-	connect(to) { this.to = to; } disconnect() { this.to = null; } start() { fakeStarts++; } stop() {}
+	constructor() { for (const p of ["gain", "pan", "playbackRate", "threshold", "ratio", "attack", "release", "frequency", "Q", "delayTime"]) this[p] = new Param(); }
+	all = new Set();
+	connect(to) { this.to = to; this.all.add(to); } disconnect(to) { to ? this.all.delete(to) : this.all.clear(); this.to = null; } start() { fakeStarts++; } stop() {}
 }
-globalThis.fakeStarts = 0;
+globalThis.fakeStarts = 0; globalThis.fakeConvolvers = 0;
 globalThis.AudioContext = class {
 	constructor() { globalThis.fakeCtx = this; this.state = "suspended"; this.currentTime = 0; this.sampleRate = 48000; }
 	resume() {} suspend() { this.state = "suspended"; }
 	createGain() { return new Node(); } createStereoPanner() { return new Node(); }
 	createBufferSource() { return new Node(); } createDynamicsCompressor() { return new Node(); }
-	createBiquadFilter() { return new Node(); }
+	createBiquadFilter() { return new Node(); } createDelay() { return new Node(); }
+	createConvolver() { fakeConvolvers++; return new Node(); }
 };
 globalThis.AudioBuffer = class {
 	constructor(o) { this.data = Array.from({length: o.numberOfChannels}, () => new Float32Array(o.length)); globalThis.fakeBuffer = this; }
@@ -209,6 +211,116 @@ func TestLowPass(t *testing.T) {
 		}
 		if tt.name == "nonsense" && !p.buses[0].Get("to").Equal(p.filters[0]) {
 			t.Errorf("%s: bus 0 is not dull", tt.name)
+		}
+	}
+}
+
+// TestRoom walks through rooms, two seconds in each, and looks at which convolver the voices reach in the end, and at how many were made.
+func TestRoom(t *testing.T) {
+	enter := func(decay uint16, cutoff float32) audio.Cmd {
+		return audio.Cmd{Op: audio.OpRoom, Bus: 2, DecayMs: decay, Cutoff: cutoff, OnsetMs: 20}
+	}
+	hall, hut, out := enter(1200, 5000), enter(400, 5000), enter(0, 0)
+	for _, tt := range []struct {
+		name  string
+		rooms []audio.Cmd
+		made  int
+		in    float64 // Seconds that the room lasts, 0 for none.
+	}{
+		{"none", nil, 0, 0},
+		{"a hall", []audio.Cmd{hall}, 1, 1.2},
+		{"in and out", []audio.Cmd{hall, out}, 1, 0},
+		{"out and in, again and again", []audio.Cmd{hall, out, hall, out, hall}, 1, 1.2},
+		{"between two", []audio.Cmd{hall, hut, hall, hut}, 2, 0.4},
+		{"more than are kept", []audio.Cmd{hall, hut, enter(500, 0), enter(600, 0), enter(700, 0), enter(800, 0), enter(900, 0), hall}, 8, 1.2},
+		{"nonsense", []audio.Cmd{hut, enter(500, float32(math.NaN())), {Op: audio.OpRoom, Bus: audio.MaxBuses, DecayMs: 300}}, 1, 0.4},
+	} {
+		p := newPlayer(t, 2)
+		run(t, p)
+		for i := range tt.rooms {
+			for k := range 50 {
+				at(2*float64(i) + 0.04*float64(k))
+				p.Submit(tt.rooms[i : i+1])
+				if _, err := p.Poll(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if n := js.Global().Get("fakeConvolvers").Int(); n != tt.made {
+			t.Errorf("%s: %d rooms made, want %d", tt.name, n, tt.made)
+		}
+		if p.room.in.IsUndefined() {
+			if tt.made > 0 {
+				t.Errorf("%s: there is no room", tt.name)
+			}
+			continue
+		}
+		p.Submit([]audio.Cmd{{Op: audio.OpPlay, Params: audio.Params{Gain: 1, Rate: 1, Room: 0.5}}})
+		v := &p.voices[0]
+		if !v.src.Get("all").Call("has", v.room).Bool() || !v.room.Get("to").Equal(p.room.in) || v.room.Get("gain").Get("value").Float() != 0.5 {
+			t.Errorf("%s: the voice does not reach the room", tt.name)
+		}
+		if !p.room.out.Get("to").Equal(p.buses[2]) {
+			t.Errorf("%s: the room is not on its bus", tt.name)
+		}
+		secs, open := 0.0, 0
+		for i := range p.room.kinds {
+			k := &p.room.kinds[i]
+			if k.gate.IsUndefined() || !p.room.onset.Get("all").Call("has", k.gate).Bool() {
+				continue
+			}
+			if open++; k.gate.Get("gain").Get("value").Float() == 1 && k.gate.Get("all").Call("has", k.node).Bool() && k.node.Get("to").Equal(p.room.out) {
+				secs = k.node.Get("buffer").Get("data").Index(0).Get("length").Float() / 48000
+			}
+		}
+		if math.Abs(secs-tt.in) > 0.001 || tt.in == 0 && open != 0 || open > 2 {
+			t.Errorf("%s: %d rooms are at work, and the one one is in lasts %.3f s, not %.3f", tt.name, open, secs, tt.in)
+		}
+	}
+}
+
+// TestRoomAtOnce looks at which room is heard right after one was asked for that is not made yet, and once it is.
+func TestRoomAtOnce(t *testing.T) {
+	heard := func(p *Player) uint16 {
+		for i := range p.room.kinds {
+			if k := &p.room.kinds[i]; k.joined && k.gate.Get("gain").Get("value").Float() == 1 {
+				return k.decay
+			}
+		}
+		return 0
+	}
+	for _, tt := range []struct {
+		name     string
+		were     []uint16 // Rooms one was in, in ms.
+		in, want uint16
+	}{
+		{"the first", nil, 1200, 0},
+		{"from outside", []uint16{1200, 0}, 800, 1200},
+		{"nearer to one of before", []uint16{400, 1200}, 500, 400},
+		{"nearest to this one", []uint16{400, 1200}, 1000, 1200},
+	} {
+		p := newPlayer(t, 2)
+		run(t, p)
+		now := 0.0
+		enter := func(decay uint16, polls int) {
+			p.Submit([]audio.Cmd{{Op: audio.OpRoom, DecayMs: decay, Cutoff: 5000}})
+			for range polls {
+				now += 0.04
+				at(now)
+				if _, err := p.Poll(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, decay := range tt.were {
+			enter(decay, 50)
+		}
+		enter(tt.in, 2)
+		if got := heard(p); got != tt.want {
+			t.Errorf("%s: hears a room of %d ms at once, want %d", tt.name, got, tt.want)
+		}
+		if enter(tt.in, 50); heard(p) != tt.in {
+			t.Errorf("%s: hears a room of %d ms in the end, want %d", tt.name, heard(p), tt.in)
 		}
 	}
 }
