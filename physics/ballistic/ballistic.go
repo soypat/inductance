@@ -1,5 +1,5 @@
-// Package projectile has what flies out of a gun, a tube or an explosion: rounds from their data sheets, what they are made
-// of and carry, how they fly, the splinters that they leave, and what armour does to them.
+// Package ballistic has what flies out of a gun, a tube or an explosion: rounds from their data sheets, what they are made
+// of and carry, how they fly, the splinters that they leave, and what armour and flesh do to them.
 //
 // It gives physical quantities and knows no health, armour classes or weapons. A game turns energy and momentum into those
 // as it likes. There are no kinds of round either: APFSDS is a thin tungsten rod, HEAT a shell with a [Shaped] filler, HESH one with
@@ -8,7 +8,7 @@
 // All but [Armour] works on integers. It gives the same result on every machine, allocates nothing and may be called in a
 // tick. A round does not change in flight, so work out what follows from it once, when the program starts, and not for each
 // shot. [Armour] is for writing tables: see package physics.
-package projectile
+package ballistic
 
 import (
 	"github.com/soypat/inductance/fix"
@@ -37,6 +37,8 @@ const (
 	Uranium  // uranium
 	// Splinter is a piece of a steel case, with sharp edges.
 	Splinter // splinter
+	// Pointed is Jacketed with the point of a rifle bullet, which goes nose first through a body for a while before it tumbles.
+	Pointed // pointed
 
 	NumCompositions = iota // none
 )
@@ -46,17 +48,22 @@ var compositions = [NumCompositions]struct {
 	hard    uint16 // Percent of its energy that counts against armour, of what jacketed lead brings to bear.
 	flesh   uint16 // Calibers of flesh that take its speed down to 37%. Not lengths, as long bullets tumble.
 	flatten uint16 // Percent of its caliber that it is wide after it has struck fibres. See Armour.Limit.
+	nose    uint16 // Calibers of flesh that it goes through nose first before that. See Flesh.
 }{
-	Jacketed:  {100, 55, 215},
-	Lead:      {100, 30, 215},
-	SoftPoint: {60, 25, 215},
-	Cast:      {110, 90, 215},
-	Shell:     {20, 40, 215},
-	Steel:     {200, 140, 142},
-	Tungsten:  {300, 400, 142},
-	Uranium:   {330, 400, 142},
-	Splinter:  {200, 15, 142},
+	Jacketed:  {100, 55, 215, 0},
+	Lead:      {100, 30, 215, 0},
+	SoftPoint: {60, 25, 215, 0},
+	Cast:      {110, 90, 215, 0},
+	Shell:     {20, 40, 215, 0},
+	Steel:     {200, 140, 142, 0},
+	Tungsten:  {300, 400, 142, 0},
+	Uranium:   {330, 400, 142, 0},
+	Splinter:  {200, 15, 142, 0},
+	Pointed:   {100, 30, 215, 19},
 }
+
+// noseFirst is flesh, as in compositions, for what goes nose first: with a drag coefficient of 0.35, through 1060 kg/m³.
+const noseFirst = 140
 
 // Solid is one solid thing.
 type Solid struct {
@@ -81,9 +88,37 @@ func (s *Solid) Reach(drag fix.Q, medium physics.Density) fix.Q {
 	return physics.RelaxationLength(s.Mass, s.Section(), drag, medium)
 }
 
-// Flesh returns the same for the inside of a body, where s tumbles and opens up.
-func (s *Solid) Flesh() fix.Q {
-	return physics.Q(physics.MulDiv(uint64(s.Caliber)*uint64(compositions[s.Composition].flesh), uint64(fix.One), uint64(physics.Metre)))
+// Flesh is how something slows down inside a body. The zero value gets stuck at once.
+//
+// A pointed bullet goes nose first at the start and leaves a channel hardly wider than itself. Then it turns over, and only there it does
+// what it is known for: after some 15 to 18 cm for 7.62×51 mm and 12 cm for 5.56×45 mm M193, as M. L. Fackler and J. A. Malinowski measured
+// it in gelatin (Letterman Army Institute of Research, reports 231 and 239, 1987).
+type Flesh struct {
+	Straight fix.Q // Metres that it goes nose first. Zero for what does not.
+	Nose     fix.Q // Metres on which its speed falls to 37% on that way,
+	Beyond   fix.Q // and after it, where it tumbles and opens up.
+}
+
+// Flesh returns that of s.
+func (s *Solid) Flesh() Flesh {
+	calibers := func(n uint16) fix.Q {
+		return physics.Q(physics.MulDiv(uint64(s.Caliber)*uint64(n), uint64(fix.One), uint64(physics.Metre)))
+	}
+	c := &compositions[s.Composition]
+	return Flesh{Straight: calibers(c.nose), Nose: calibers(noseFirst), Beyond: calibers(c.flesh)}
+}
+
+// Slows returns the share of its speed that something still has behind so many metres of a body, of which it had gone through some before.
+func (f *Flesh) Slows(gone, thick fix.Q) fix.Q {
+	if f.Beyond <= 0 {
+		return 0
+	}
+	nose := min(max(f.Straight-gone, 0), thick)
+	left := physics.Decay(thick-nose, f.Beyond)
+	if nose > 0 {
+		left = left.Mul(physics.Decay(nose, f.Nose))
+	}
+	return left
 }
 
 // Fuse is when a filler goes off. The simulation finds the moment.

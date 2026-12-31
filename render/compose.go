@@ -25,9 +25,13 @@ const (
 )
 
 // Compose says how a frame's world picture reaches the screen: smoothed as Antialias says, scaled
-// once to the screen with Filter, and the overlay drawn over it. The same values serve every
-// backend. It holds no memory. The zero value is linear and not smoothed.
+// once to the screen with Filter, its colours taken away as Grey says, and the overlay drawn over
+// it. The same values serve every backend. It holds no memory. The zero value is linear, not
+// smoothed, and in full colour.
 type Compose struct {
 	Filter    Filter
 	Antialias Antialias
+	// Grey is how much of the world's colour is taken away, in 255ths: at 255 each pixel is the
+	// grey as bright as it was. The overlay keeps its colours.
+	Grey uint8
 }

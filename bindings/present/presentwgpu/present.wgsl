@@ -9,6 +9,8 @@
 @group(0) @binding(1) var overlay: texture_2d<f32>;
 // Linear or nearest, as render.Compose.Filter says.
 @group(1) @binding(0) var pick: sampler;
+// How much of the picture's colour is taken away, 0 to 1: render.Compose.Grey.
+@group(1) @binding(1) var<uniform> grey: f32;
 
 @vertex
 fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -122,14 +124,15 @@ fn fs_fxaa(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 	return vec4f(blended) / 255.0;
 }
 
-// The compose pass scales the picture to the screen with the sampler and lays the overlay
-// over it.
+// The compose pass scales the picture to the screen with the sampler, takes colour from it, and
+// lays the overlay over it.
 @fragment
 fn fs_compose(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 	let uv = pos.xy / vec2f(textureDimensions(overlay));
-	let world = textureSampleLevel(picture, pick, uv, 0.0);
+	let seen = textureSampleLevel(picture, pick, uv, 0.0).rgb;
+	let world = mix(seen, vec3f(dot(seen, vec3f(77.0, 150.0, 29.0) / 256.0)), grey);
 	let over = textureLoad(overlay, vec2i(pos.xy), 0);
-	var c = mix(world.rgb, over.rgb, over.a);
+	var c = mix(world, over.rgb, over.a);
 	if SRGB {
 		// The target encodes to sRGB; the bytes already are.
 		c = select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));

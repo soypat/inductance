@@ -186,6 +186,41 @@ func TestScreenOverlay(t *testing.T) {
 	}
 }
 
+// TestScreenGrey takes colour away and gives it back, of worlds as large as the screen and smaller.
+func TestScreenGrey(t *testing.T) {
+	over := raster.NewImage(sw, sh)
+	for x := range sw {
+		copy(over.Pix[4*x:], []uint8{255, 0, 0, uint8(255 * (x & 1))})
+	}
+	s, canvas := newScreen(t, raster.AntialiasConfig{})
+	ref := newReference(t)
+	if err := s.Overlay(&over, 0, sh); err != nil {
+		t.Fatal(err)
+	}
+	ref.Overlay(&over, 0, sh)
+	for _, tc := range []struct {
+		scale  int
+		filter render.Filter
+		tol    int // Browsers weigh the colours a little differently, and blend in their own precision.
+	}{{1, render.FilterNearest, 2}, {2, render.FilterNearest, 2}, {4, render.FilterLinear, 3}} {
+		world := pattern(sw/tc.scale, sh/tc.scale, func(x, y int) [3]uint8 {
+			x, y = x*tc.scale, y*tc.scale
+			return [3]uint8{uint8(x * 255 / sw), uint8(y * 255 / sh), uint8(255 - x*255/sw)}
+		})
+		for _, grey := range []uint8{0, 255, 100, 0} {
+			c := render.Compose{Filter: tc.filter, Grey: grey}
+			if err := s.Present(&world, c); err != nil {
+				t.Fatal(err)
+			}
+			ref.Present(&world, c)
+			got := read(canvas)
+			if x, y, g, w, ok := differ(&got, ref.Frame(), tc.tol); ok {
+				t.Errorf("a world of 1/%d, %v, grey %d: pixel (%d, %d) is %v, rendersoft.Memory gives %v", tc.scale, tc.filter, grey, x, y, g, w)
+			}
+		}
+	}
+}
+
 func TestScreenResize(t *testing.T) {
 	world := pattern(sw, sh, func(x, y int) [3]uint8 { return [3]uint8{10, 20, 30} })
 	red := pattern(sw, sh, func(x, y int) [3]uint8 { return [3]uint8{255, 0, 0} })

@@ -187,6 +187,38 @@ func TestMemoryAntialias(t *testing.T) {
 	}
 }
 
+// TestMemoryGrey checks that the world loses its colour and not its brightness, and the overlay
+// neither.
+func TestMemoryGrey(t *testing.T) {
+	const w, h = 2, 1 // The overlay covers the second pixel.
+	over := raster.NewImage(w, h)
+	copy(over.Pix[4:], []uint8{255, 0, 0, 255})
+	m := newMemory(t, w, h, raster.AntialiasConfig{})
+	m.Overlay(&over, 0, h)
+	for _, tc := range []struct {
+		name  string
+		world [3]uint8
+		grey  uint8
+		want  [4]uint8
+	}{
+		{"in full colour", [3]uint8{200, 100, 40}, 0, [4]uint8{200, 100, 40, 255}},
+		{"half of it", [3]uint8{200, 100, 40}, 128, [4]uint8{161, 112, 82, 255}},
+		{"none", [3]uint8{200, 100, 40}, 255, [4]uint8{123, 123, 123, 255}},
+		{"white stays", [3]uint8{255, 255, 255}, 255, [4]uint8{255, 255, 255, 255}},
+	} {
+		world := pattern(w, h, func(x, y int) [3]uint8 { return tc.world })
+		if err := m.Present(&world, render.Compose{Filter: render.FilterNearest, Grey: tc.grey}); err != nil {
+			t.Fatal(err)
+		}
+		if got := pixelAt(m.Frame(), 0, 0); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+		if got := pixelAt(m.Frame(), 1, 0); got != [4]uint8{255, 0, 0, 255} {
+			t.Errorf("%s: the overlay became %v", tc.name, got)
+		}
+	}
+}
+
 func TestMemoryResize(t *testing.T) {
 	const w, h = 8, 4
 	world := pattern(w, h, func(x, y int) [3]uint8 { return [3]uint8{10, 20, 30} })

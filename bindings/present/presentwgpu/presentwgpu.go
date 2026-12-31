@@ -13,8 +13,10 @@ package presentwgpu
 
 import (
 	_ "embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 
@@ -55,6 +57,9 @@ type Config struct {
 	Antialias raster.AntialiasConfig
 }
 
+// greySize is the size of the uniform buffer, in bytes: an f32.
+const greySize = 4
+
 // texture is a texture of the screen and its view.
 type texture struct {
 	tex  *wgpu.Texture
@@ -86,13 +91,16 @@ type Screen struct {
 
 	module         *wgpu.ShaderModule
 	pictureLayout  *wgpu.BindGroupLayout // Group 0: picture and overlay.
-	samplerLayout  *wgpu.BindGroupLayout // Group 1: the sampler.
+	samplerLayout  *wgpu.BindGroupLayout // Group 1: the sampler and grey.
 	fxaaLayout     *wgpu.PipelineLayout
 	composeLayout  *wgpu.PipelineLayout
 	fxaa           *wgpu.RenderPipeline // Draws the smoothed texture.
 	compose        *wgpu.RenderPipeline // Draws the target.
 	samplers       [2]*wgpu.Sampler     // By render.Filter.
 	samplerGroups  [2]*wgpu.BindGroup
+	grey           *wgpu.Buffer   // How much colour is taken away.
+	greyBytes      [greySize]byte // What to write there.
+	greyWrote      uint8          // The render.Compose.Grey that is there.
 	world          texture
 	smoothed       texture
 	overlay        texture
@@ -157,8 +165,11 @@ func (s *Screen) Configure(cfg Config) (err error) {
 		return err
 	}
 	if s.samplerLayout, err = s.device.TryCreateBindGroupLayout(&wgpu.BindGroupLayoutDescriptor{
-		Label:   "presentwgpu sampler",
-		Entries: []wgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: wgpu.ShaderStageFragment, Sampler: wgpu.SamplerBindingLayout{Type: wgpu.SamplerBindingTypeFiltering}}},
+		Label: "presentwgpu sampler",
+		Entries: []wgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: wgpu.ShaderStageFragment, Sampler: wgpu.SamplerBindingLayout{Type: wgpu.SamplerBindingTypeFiltering}},
+			{Binding: 1, Visibility: wgpu.ShaderStageFragment, Buffer: wgpu.BufferBindingLayout{Type: wgpu.BufferBindingTypeUniform, MinBindingSize: greySize}},
+		},
 	}); err != nil {
 		return err
 	}
@@ -180,6 +191,13 @@ func (s *Screen) Configure(cfg Config) (err error) {
 	if s.compose, err = s.pipeline("presentwgpu compose", s.composeLayout, "fs_compose", s.format); err != nil {
 		return err
 	}
+	if s.grey, err = s.device.TryCreateBuffer(&wgpu.BufferDescriptor{
+		Label: "presentwgpu grey",
+		Usage: wgpu.BufferUsageUniform | wgpu.BufferUsageCopyDst,
+		Size:  greySize, // Zeroed: in full colour.
+	}); err != nil {
+		return err
+	}
 	for f, mode := range [2]wgpu.FilterMode{render.FilterLinear: wgpu.FilterModeLinear, render.FilterNearest: wgpu.FilterModeNearest} {
 		if s.samplers[f], err = s.device.TryCreateSampler(&wgpu.SamplerDescriptor{
 			Label:         "presentwgpu " + render.Filter(f).String(),
@@ -197,7 +215,7 @@ func (s *Screen) Configure(cfg Config) (err error) {
 		if s.samplerGroups[f], err = s.device.TryCreateBindGroup(&wgpu.BindGroupDescriptor{
 			Label:   "presentwgpu " + render.Filter(f).String(),
 			Layout:  s.samplerLayout,
-			Entries: []wgpu.BindGroupEntry{{Binding: 0, Sampler: s.samplers[f]}},
+			Entries: []wgpu.BindGroupEntry{{Binding: 0, Sampler: s.samplers[f]}, {Binding: 1, Buffer: s.grey, Size: greySize}},
 		}); err != nil {
 			return err
 		}
@@ -341,6 +359,13 @@ func (s *Screen) presentSurface(c render.Compose) error {
 
 // draw encodes the frame's passes to target and submits them.
 func (s *Screen) draw(target *wgpu.TextureView, c render.Compose) error {
+	if c.Grey != s.greyWrote {
+		binary.LittleEndian.PutUint32(s.greyBytes[:], math.Float32bits(float32(c.Grey)/255))
+		if err := s.queue.TryWriteBuffer(s.grey, 0, s.greyBytes[:]); err != nil {
+			return err
+		}
+		s.greyWrote = c.Grey
+	}
 	enc, err := s.device.TryCreateCommandEncoder(nil)
 	if err != nil {
 		return err
@@ -458,6 +483,7 @@ func (s *Screen) Close() {
 		release(s.samplerGroups[i])
 		release(s.samplers[i])
 	}
+	release(s.grey)
 	release(s.compose)
 	release(s.fxaa)
 	release(s.composeLayout)

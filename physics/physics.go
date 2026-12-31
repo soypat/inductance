@@ -1,6 +1,6 @@
 // Package physics has units of measure and the laws that go from one to another: energy, momentum, drag, collisions, how
 // things turn, the size of explosions, and what a material withstands. It knows nothing of guns, bodies or games.
-// Package physics/projectile builds on it, and package physics/materialconst holds what is known of real materials.
+// Package physics/ballistic builds on it, and package physics/materialconst holds what is known of real materials.
 //
 // Quantities of a data sheet are integers of a small unit, each with a type of its own: [Mass], [Length], [Area],
 // [Density], [Areal], [Energy], [Inertia]. Those that a simulation moves by are of type [fix.Q], in metres, seconds and newton

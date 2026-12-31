@@ -1,4 +1,4 @@
-package projectile_test
+package ballistic_test
 
 import (
 	"math"
@@ -6,8 +6,8 @@ import (
 
 	"github.com/soypat/inductance/fix"
 	"github.com/soypat/inductance/physics"
+	. "github.com/soypat/inductance/physics/ballistic"
 	"github.com/soypat/inductance/physics/materialconst"
-	. "github.com/soypat/inductance/physics/projectile"
 )
 
 const (
@@ -64,8 +64,37 @@ func TestPunch(t *testing.T) {
 	if got := ball.Punch(speed); got < 6900 || got > 7000 { // 3336 J on 0.480 cm².
 		t.Errorf("7.62 has %d J/cm²", got)
 	}
-	if s, b, h := soft.Flesh(), ball.Flesh(), steel.Flesh(); s >= b || b >= h {
-		t.Errorf("a soft point gets through %v m of flesh, a jacketed one %v, steel %v", s, b, h)
+}
+
+// A pointed rifle bullet hardly slows down in what it is through before it tumbles, and tumbles in a trunk.
+func TestFlesh(t *testing.T) {
+	const arm, leg, trunk = 8 * fix.One / 100, 14 * fix.One / 100, fix.One / 4
+	for _, tc := range []struct {
+		name        string
+		made        Composition
+		gone, thick fix.Q
+		least, most float64 // Of its energy that stays there.
+	}{
+		{"pointed, arm", Pointed, 0, arm, 0.12, 0.15},
+		{"pointed, leg", Pointed, 0, leg, 0.20, 0.25},
+		{"pointed, trunk", Pointed, 0, trunk, 0.63, 0.72},
+		{"pointed, arm behind a trunk", Pointed, trunk, arm, 0.45, 0.55},
+		{"round, arm", Jacketed, 0, arm, 0.27, 0.35},
+		{"round, trunk", Jacketed, 0, trunk, 0.63, 0.72},
+		{"soft point, arm", SoftPoint, 0, arm, 0.50, 0.60},
+		{"steel, trunk", Steel, 0, trunk, 0.33, 0.40},
+		{"steel, nothing in the way", Steel, 0, 0, 0, 0},
+	} {
+		r := ball762()
+		r.Composition = tc.made
+		f := r.Flesh()
+		left := float(f.Slows(tc.gone, tc.thick))
+		if stays := 1 - left*left; stays < tc.least || stays > tc.most {
+			t.Errorf("%s: %.2f of its energy stays there, want %v to %v", tc.name, stays, tc.least, tc.most)
+		}
+	}
+	if stuck := new(Flesh); stuck.Slows(0, arm) != 0 {
+		t.Error("what goes through nothing gets through an arm")
 	}
 }
 

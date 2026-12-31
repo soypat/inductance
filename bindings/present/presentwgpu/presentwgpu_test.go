@@ -299,6 +299,34 @@ func TestOverlay(t *testing.T) {
 	}
 }
 
+// TestGrey takes colour away and gives it back.
+func TestGrey(t *testing.T) {
+	world := pattern(sw, sh, func(x, y int) [3]uint8 {
+		return [3]uint8{uint8(x * 255 / sw), uint8(y * 255 / sh), uint8(255 - x*255/sw)}
+	})
+	over := raster.NewImage(sw, sh)
+	for x := range sw {
+		copy(over.Pix[4*x:], []uint8{255, 0, 0, uint8(255 * (x & 1))})
+	}
+	s, tg := newScreen(t, wgpu.TextureFormatRGBA8Unorm, raster.AntialiasConfig{})
+	ref := newReference(t)
+	if err := s.Overlay(&over, 0, sh); err != nil {
+		t.Fatal(err)
+	}
+	ref.Overlay(&over, 0, sh)
+	for _, grey := range []uint8{0, 255, 100, 0} {
+		c := render.Compose{Filter: render.FilterNearest, Grey: grey}
+		if err := s.Present(&world, c); err != nil {
+			t.Fatal(err)
+		}
+		ref.Present(&world, c)
+		got := tg.read(t)
+		if x, y, g, w, ok := differ(&got, ref.Frame(), 1); ok { // GPUs may round either way.
+			t.Errorf("grey %d: pixel (%d, %d) is %v, rendersoft.Memory gives %v", grey, x, y, g, w)
+		}
+	}
+}
+
 // TestResize checks that the overlay is kept while the size stays and cleared when it changes.
 func TestResize(t *testing.T) {
 	world := pattern(sw, sh, func(x, y int) [3]uint8 { return [3]uint8{10, 20, 30} })
@@ -354,9 +382,11 @@ func TestPresentAllocs(t *testing.T) {
 	s, _ := newScreen(t, wgpu.TextureFormatRGBA8Unorm, raster.AntialiasConfig{})
 	world := pattern(sw/2, sh/2, func(x, y int) [3]uint8 { return gray(uint8(x ^ y)) })
 	over := raster.NewImage(sw, sh)
+	c := render.Compose{Antialias: render.AntialiasEdge}
 	frame := func() {
+		c.Grey++
 		s.Overlay(&over, 0, 8)
-		s.Present(&world, render.Compose{Antialias: render.AntialiasEdge})
+		s.Present(&world, c)
 	}
 	frame()
 	if n := testing.AllocsPerRun(20, frame); n != 0 {

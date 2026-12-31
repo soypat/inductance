@@ -1,4 +1,4 @@
-package projectile_test
+package ballistic_test
 
 import (
 	"math"
@@ -6,8 +6,8 @@ import (
 
 	"github.com/soypat/inductance/fix"
 	"github.com/soypat/inductance/physics"
+	. "github.com/soypat/inductance/physics/ballistic"
 	"github.com/soypat/inductance/physics/materialconst"
-	. "github.com/soypat/inductance/physics/projectile"
 )
 
 // Speeds that were measured on real armour, against those that follow from its material.

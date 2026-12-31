@@ -1,4 +1,4 @@
-package projectile
+package ballistic
 
 import (
 	"github.com/soypat/inductance/fix"

@@ -23,7 +23,7 @@ The engine module depends on nothing but [`kui`](https://github.com/soypat/kui),
     - [`inductance/lockstep/audit`](./lockstep/audit): Reads sim state by its type: whether a type is plain enough to be state, what changed between two states, and the replay of a logged game. Uses reflection and allocates: for tests, servers and offline tools.
     - [`inductance/lockstep/locksteptest`](./lockstep/locksteptest): Checks that a sim is deterministic by running it twice side by side.
 - [`inductance/physics`](./physics): Units of measure and the laws that go from one to another: energy, momentum, drag, collisions, how things turn, the size of explosions, and what a material withstands. Knows nothing of guns, bodies or games.
-    - [`inductance/physics/projectile`](./physics/projectile): What flies out of a gun, a tube or an explosion: rounds from their data sheets, how they fly, the splinters they leave and what armour does to them.
+    - [`inductance/physics/ballistic`](./physics/ballistic): What flies out of a gun, a tube or an explosion: rounds from their data sheets, how they fly, the splinters they leave and what armour and flesh do to them.
     - [`inductance/physics/materialconst`](./physics/materialconst): What is known of real materials: data sheets of solids, densities of the media things fly through and the speed of sound in them.
 - [`inductance/render`](./render): Backend-neutral vocabulary of drawing: where models are and what the camera sees. Software and WebGPU backends consume the same values.
     - [`inductance/render/rendersoft`](./render/rendersoft): Vertex stage of the software backend. Culls, transforms, clips and projects meshes into screen triangles.

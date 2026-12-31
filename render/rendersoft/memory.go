@@ -119,23 +119,29 @@ func (m *Memory) Present(world *raster.Image, c render.Compose) error {
 		m.aa.Apply(&smoothed, world)
 		pic = &smoothed
 	}
-	compose(&m.frame, pic, &m.overlay, c.Filter)
+	compose(&m.frame, pic, &m.overlay, c)
 	return nil
 }
 
-// compose writes into dst pic scaled to dst's size by filter, with over, dst's size, blended over
-// it.
-func compose(dst, pic, over *raster.Image, filter render.Filter) {
+// compose writes into dst pic scaled to dst's size and made grey as how says, with over, dst's size,
+// blended over it.
+func compose(dst, pic, over *raster.Image, how render.Compose) {
 	w, h := dst.W, dst.H
 	for y := range h {
 		d := dst.Pix[y*dst.Stride:][:4*w]
 		o := over.Pix[y*over.Stride:][:4*w]
 		for x := range w {
 			var c [3]int
-			if filter == render.FilterNearest {
+			if how.Filter == render.FilterNearest {
 				c = nearest(pic, x, y, w, h)
 			} else {
 				c = linear(pic, x, y, w, h)
+			}
+			if grey := int(how.Grey); grey > 0 {
+				luma := (77*c[0] + 150*c[1] + 29*c[2]) >> 8 // As raster.Antialias has it.
+				for i := range c {
+					c[i] = (c[i]*(255-grey) + luma*grey + 127) / 255
+				}
 			}
 			a := int(o[4*x+3])
 			for i := range 3 {

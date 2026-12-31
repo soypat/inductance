@@ -1,4 +1,4 @@
-package projectile
+package ballistic
 
 import (
 	"math"

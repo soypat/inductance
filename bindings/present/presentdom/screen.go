@@ -55,8 +55,10 @@ func (o *offscreen) size(w, h int) {
 // without WebGPU, where presentwgpu.Screen is the first choice. The world goes through an
 // offscreen canvas the world's size and is drawn scaled with one drawImage, the browser's filter
 // set by Compose.Filter; the overlay goes through an offscreen canvas the screen's size and is
-// drawn over it. Antialias runs raster.Antialias on the CPU, on one thread: about 4 ns a pixel
-// of a flat world in wasm, 18 of a busy one (DESIGN section 24).
+// drawn over it. Compose.Grey is a rectangle blended over the world before that is scaled, as a
+// browser that paints on the CPU takes 3 ns for each pixel of it. Antialias runs raster.Antialias
+// on the CPU, on one thread: about 4 ns a pixel of a flat world in wasm, 18 of a busy one (DESIGN
+// section 24).
 //
 // The smoothed world and the antialias buffer are the Screen's, made in one allocation when the
 // world grows. Like every syscall/js user it allocates in the calls it makes to JavaScript.
@@ -145,6 +147,14 @@ func (s *Screen) Present(world *raster.Image, c render.Compose) error {
 	s.world.size(world.W, world.H)
 	s.copy(s.world.array, pic, 0, pic.H)
 	s.world.ctx.Call("putImageData", s.world.data, 0, 0)
+	if c.Grey > 0 {
+		// Black has no saturation, and gives that to what is under it, which stays as bright. The
+		// next putImageData replaces it, whatever the context is set to.
+		ctx := s.world.ctx
+		ctx.Set("globalCompositeOperation", "saturation")
+		ctx.Set("globalAlpha", float64(c.Grey)/255)
+		ctx.Call("fillRect", 0, 0, world.W, world.H)
+	}
 	s.ctx.Set("imageSmoothingEnabled", c.Filter == render.FilterLinear)
 	s.ctx.Call("drawImage", s.world.canvas, 0, 0, s.w, s.h)
 	s.ctx.Call("drawImage", s.overlay.canvas, 0, 0)

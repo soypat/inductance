@@ -88,7 +88,7 @@ Rules:
   the reference that fancier ones are fuzzed against.
 - Leaf packages sit below every tier, like lneto's protocol packages: anything may import them, and
   they import only other leaf packages, without cycles (`physics` builds on `fix`;
-  `physics/materialconst` and `physics/projectile` on both). Fixed-point numbers live in `fix`, not
+  `physics/materialconst` and `physics/ballistic` on both). Fixed-point numbers live in `fix`, not
   in the root package.
 - Errors are `inductance.Error`, a small `uint8` enum of constants named by a `stringer` table, so
   they never allocate, as in kui and lneto: `ErrConfig`, `ErrCapacity`, `ErrBound`, `ErrFormat`,
@@ -1086,12 +1086,13 @@ reset each frame, with fixed capacity (Recoil's `TypedRenderBuffer`,
 - **Presenting is a backend step, set by `render.Compose`.** A frame is a world picture at the
   resolution the game can afford and an overlay at the screen's, for text and HUD. Presenting
   smooths the world's edges if `Compose.Antialias` asks, scales it to the screen once by
-  `Compose.Filter` (linear, or nearest for a blocky look), and lays the overlay over it, so text
-  stays sharp whatever the world's resolution. Each layer has its contract, as kui's do:
+  `Compose.Filter` (linear, or nearest for a blocky look), takes as much of its colour away as
+  `Compose.Grey` says, and lays the overlay over it, so text stays sharp and in colour whatever the
+  world is. Each layer has its contract, as kui's do:
 
   | Layer | What it is | Memory |
   |---|---|---|
-  | `render.Compose`, `Filter`, `Antialias` | Backend-neutral vocabulary; the WebGPU backend reads it too | A value |
+  | `render.Compose`: `Filter`, `Antialias`, `Grey` | Backend-neutral vocabulary; the WebGPU backend reads it too | A value |
   | `rendersoft.Screen` | The software backend's present contract: `Resize`, `Size`, `Overlay(img, y0, y1)`, `Present(world, c)`, as kui's `display.Screen`. The host owns the window or canvas and tells the screen its size | Images stay the caller's; a screen keeps copies on the GPU or in the page |
   | `rendersoft.Memory` | A `Screen` in memory: composes on the CPU in integers into an image the caller reads, for tests, screenshots and runs without a window. The reference the other screens are tested against | One buffer, the caller's or `Allocate`'s, sized up front by `rendersoft.MemorySize` for the largest screen and world |
   | `presentwgpu.Screen` | WebGPU on desktop (wgpu-native) and in the browser (`navigator.gpu`), one Go API and one WGSL source: an FXAA pass, then a compose pass | World, smoothed and overlay textures, made again only when a size changes |
@@ -2054,22 +2055,23 @@ revisit it. Changing one follows section 1 like any other change and updates its
 - **Physics is laws, not a game.** `physics` holds units and the laws between them: energy,
   momentum, weight, turning (inertia, angular momentum, centripetal force), drag, blast scaling, the
   pressure of a blast (after Kinney and Graham) and its loudness in decibels, materials.
-  `physics/projectile` holds rounds, their filler and fragments, flight with drop and drag, and the
+  `physics/ballistic` holds rounds, their filler and fragments, flight with drop and drag, and the
   plates that stop them. `physics/materialconst` holds what is known of real materials: data sheets
   of solids, and the densities of air and water and the speed of sound in air. None knows health,
   classes or stagger: a game turns energy and what passed a plate into those (zombies' `shooter`). A
   collision there is only what two bodies exchange (`Stick`, the inelastic one); finding who hits
   whom stays in the sim and `grid`. Recoil has none of it: a weapon deals one damage per armour
   class, and its projectiles fall with gravity and feel no drag. Measured by zombies on the
-  i5-12400F, wall time: `Flight.Step` 68 ns, `Drop` 14 ns, `Behind` 8 ns. *Revisit when* a second
-  game uses them: what only one game uses goes back to it.
+  i5-12400F, wall time: `Flight.Step` 68 ns, `Drop` 14 ns, `Behind` 8 ns, `Flesh.Slows` 6 ns and
+  10 for a pointed bullet. *Revisit when* a second game uses them: what only one game uses goes
+  back to it.
 - **Data sheets in small integer units, motion in `fix.Q`.** Named types: `Mass` (mg, `int32`),
   `Length` (µm), `Area` (µm²), `Energy` (mJ, `int64`), `Inertia` (g·mm², `int64`), `Pressure` (Pa,
   `int64`), `Density` (g/m³), `Areal` (g/m²). Speeds, spins, distances, forces and momenta are
   `fix.Q` in m/s, rad/s, m, N, N·s and N·m·s, as they come from the sim and go back to it. *Revisit
   when* something heavier than 2 t or longer than 2 km needs a data sheet.
 - **Float64 only in `physics.Material`, its sheets in `physics/materialconst`, and
-  `projectile.Armour`.** They work out armour limits from material properties; a game writes the
+  `ballistic.Armour`.** They work out armour limits from material properties; a game writes the
   results down as integers, and a test compares them within 3%. A lockstep sim must not call them:
   the Go spec lets a compiler fuse `x*y + z`, which arm64 and `GOAMD64=v3` do and 386 and wasm do
   not, so two machines may differ by a bit. *Revisit when* a game has to work out armour at run
@@ -2090,7 +2092,10 @@ revisit it. Changing one follows section 1 like any other change and updates its
   `WriteTexture`, which copies nothing in JavaScript when the page exposes the wasm instance as a
   global `wasm`. Without WebGPU, `presentdom.Screen` copies the world into a `Uint8ClampedArray`
   with `js.CopyBytesToJS`, puts it on an offscreen canvas and draws that scaled: two copies of 4 B
-  per world pixel per frame. `presentdom.Canvas` keeps the old path, the canvas's own size and CSS
+  per world pixel per frame. `Compose.Grey` blends a rectangle over the world before it is scaled:
+  in Chrome with the canvas on the CPU, on a screen of 1080 lines, that adds 1.1–1.5 ms at 432 lines
+  and 3.1–3.8 at 720, where blending it over the scaled picture took 6.6–8.5. With WebGPU it is
+  not to be measured (216 µs a present with and without). `presentdom.Canvas` keeps the old path, the canvas's own size and CSS
   scaling, for the cubes example. *Revisit when* the canvas copies show in a profile of a browser
   without WebGPU.
 - **WebGPU enters through presenting.** `presentwgpu` uses `github.com/oliverbestmann/webgpu` at
