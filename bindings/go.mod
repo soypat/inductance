@@ -12,7 +12,7 @@ require (
 )
 
 require (
-	github.com/chewxy/math32 v1.11.2 // indirect
+	github.com/chewxy/math32 v1.12.1-0.20261230222316-8123d005d05d // indirect
 	github.com/ebitengine/purego v0.11.0 // indirect
 	github.com/jfreymuth/pulse v0.1.3 // indirect
 	github.com/oliverbestmann/webgpu/libs-android v0.0.0-20261112101134-9fc0777bdf01 // indirect

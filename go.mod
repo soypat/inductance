@@ -8,4 +8,4 @@ require (
 	github.com/soypat/kui v0.0.0-20261227145659-04f06d0fbf61
 )
 
-require github.com/chewxy/math32 v1.11.2 // indirect
+require github.com/chewxy/math32 v1.12.1-0.20261230222316-8123d005d05d // indirect

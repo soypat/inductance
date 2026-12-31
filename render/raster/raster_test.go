@@ -460,8 +460,9 @@ func TestInterpolation(t *testing.T) {
 		switch i % 4 {
 		case 2:
 			tr.b.Color, tr.c.Color = tr.a.Color, tr.a.Color
-		case 3: // Two corners of one colour: still blended.
-			tr.b.Color = tr.a.Color
+		case 3: // Two corners of one colour, each pair in turn: still blended.
+			v := [3]*Vertex{&tr.a, &tr.b, &tr.c}
+			v[i/4%3].Color = v[(i/4+1)%3].Color
 		}
 		area := float64(cross(tr.a, tr.b, tr.c))
 		if math.Abs(area) < SubPixel*SubPixel {
